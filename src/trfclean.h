@@ -2,7 +2,10 @@
 Tandem Repeats Finder
 Copyright (C) 1999-2020 Gary Benson
 
-This file is part of the Tandem Repeats Finder (TRF) program.
+Modified in TollerTR 0.1.0rc1 (2026): buffered in-memory masked FASTA formatting
+for parallel/streaming runs, larger path buffers, and strict C11 warning cleanups.
+
+This file is part of TollerTR, a modified version of Tandem Repeats Finder (TRF).
 
 TRF is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
@@ -56,7 +59,7 @@ License along with TRF.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <stdio.h>
 
-extern void PrintError( char *errortext ); /* defined in trfrun.h */
+extern void PrintError( const char *errortext ); /* defined in trfrun.h */
 
 /* Global strings to store non-tabulated information in html file */
 char hsequence[256];
@@ -96,6 +99,11 @@ void TRFClean( char *datafile, char *alignmentfile, char *tablefile,
   int maxsize, int data, int masked, char *Sequence, char *maskfile ) {
     IL *headptr = NULL, *currptr;
     int i;
+    (void)datafile;
+    (void)data;
+    (void)masked;
+    (void)Sequence;
+    (void)maskfile;
 
     /* Added by Yevgeniy Gelfand on Jan 27, 2010  */
     /* To have smaller sequences not send results */
@@ -163,11 +171,13 @@ IL *GetList( char *datafile ) {
 
     /* get hsequence line on ninth line of data file*/
     for ( counter = 0; counter < 9; counter++ )
-        fgets( hsequence, 255, fp );
+        if ( fgets( hsequence, 255, fp ) == NULL )
+            break;
 
     /* get hparameters line on twelvth line of data file*/
     for ( counter = 0; counter < 3; counter++ )
-        fgets( hparameters, 255, fp );
+        if ( fgets( hparameters, 255, fp ) == NULL )
+            break;
 
     /* get hlength from another global variable (bad practice)*/
     sprintf( hlength, "Length:  %d", Length );
@@ -450,7 +460,7 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
     char  string1[260];
     char  string2[260];
     char  string3[260];
-    char  tempfile[264];
+    char  tempfile[_MAX_PATH + 32];
     FILE *al_fp, *tmp_fp;
     IL *  currptr;
     int   moving; /* in loop moving=1 to copy strings to tempfile */
@@ -458,8 +468,7 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
     /* execute even if no repeats in list */
 
     /* make name of temporary file */
-    strcpy( tempfile, alignmentfile );
-    strcat( tempfile, ".tmp" );
+    snprintf( tempfile, sizeof( tempfile ), "%s.tmp", alignmentfile );
 
     /* open files */
     al_fp = fopen( alignmentfile, "r" );
@@ -481,8 +490,10 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
         if ( string1[0] == 'F' /* Gelfand Dec 15, 2013 */ &&
              string1[1] == 'o' ) /* Ocurrs when "Found at" is encountered */
         {
-            fgets( string2, 260, al_fp );
-            fgets( string3, 260, al_fp );
+            if ( fgets( string2, 260, al_fp ) == NULL )
+                string2[0] = '\0';
+            if ( fgets( string3, 260, al_fp ) == NULL )
+                string3[0] = '\0';
             if ( currptr != NULL ) {
                 if ( strstr( string3, currptr->ref ) != NULL ) {
                     fputs( string1, tmp_fp );
@@ -499,7 +510,8 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
         if ( string1[0] == 'D' /* Gelfand Dec 15, 2013 */ &&
              string1[1] == 'o' ) /* Occurs when "Done." is encountered */
         {
-            fgets( string2, 260, al_fp );
+            if ( fgets( string2, 260, al_fp ) == NULL )
+                string2[0] = '\0';
             fputs( string1, tmp_fp );
             fputs( string2, tmp_fp );
             fputs( "\n", tmp_fp );
@@ -522,14 +534,14 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
 void BreakAlignments( IL *headptr, char *alignmentfile ) {
     FILE *al_fp;
     FILE *out_fp;
-    char  outfile[260];
+    char  outfile[_MAX_PATH + 32];
     int   nfiles;
     IL *  currptr;
     int   alignments;
     char  headlns[30][200]; /* to hold the heading section of the file */
     char  buffer[200];      /* holds one line of alignment data */
     int   headcnt;
-    char  nextchar;
+    int   nextchar;
     int   i, j;
 
     /* Find out how many alignments there are and how many files will
@@ -565,7 +577,8 @@ void BreakAlignments( IL *headptr, char *alignmentfile ) {
         ungetc( nextchar, al_fp );
         if ( nextchar == 'F' )
             break;
-        fgets( headlns[i], 200, al_fp );
+        if ( fgets( headlns[i], 200, al_fp ) == NULL )
+            break;
         headcnt++;
     }
 
@@ -590,7 +603,10 @@ void BreakAlignments( IL *headptr, char *alignmentfile ) {
         /*move alignments to the current output file*/
         for ( j = 0; j < EO_MAX_TBL; j++ ) {
             /* copy the first line of the alignment */
-            fgets( buffer, 200, al_fp );
+            if ( fgets( buffer, 200, al_fp ) == NULL ) {
+                nextchar = 'D';
+                break;
+            }
             fputs( buffer, out_fp );
             /* copy successive lines checking for the "Found at" and
                the "Done." lines */
@@ -633,8 +649,8 @@ void BreakAlignments( IL *headptr, char *alignmentfile ) {
 }
 
 void MakeFileName( char *newname, char *oldname, int tag ) {
-    char newext[20];
-    char oldext[10];
+    char newext[32];
+    char oldext[16];
     int  numindex;
     int  count;
 
@@ -643,15 +659,15 @@ void MakeFileName( char *newname, char *oldname, int tag ) {
 
     /*find position of last number in name*/
     for ( count = 0, numindex = 0; newname[count] != '\0'; count++ ) {
-        if ( isdigit( (int) newname[count] ) )
+        if ( isdigit( (unsigned char) newname[count] ) )
             numindex = count;
     }
 
     /*get old extension */
-    strcpy( oldext, &newname[numindex + 1] );
+    snprintf( oldext, sizeof( oldext ), "%s", &newname[numindex + 1] );
 
     /* create new extension based on tag*/
-    sprintf( newext, ".%d%s", tag, oldext );
+    snprintf( newext, sizeof( newext ), ".%d%s", tag, oldext );
 
     /* copy newext in place over old newname */
     strcpy( &newname[numindex + 1], newext );
@@ -665,9 +681,9 @@ void OutputHTML( IL *headptr, char *tablefile, char *alignmentfile ) {
     int   i, j;
     int   alignments;
     int   nfiles;
-    char  outfile[260];
-    char  linkfile[260];
-    char  namebuffer[260];
+    char  outfile[_MAX_PATH + 32];
+    char  linkfile[_MAX_PATH + 32];
+    char  namebuffer[_MAX_PATH + 32];
 
     /* find out how many elements there are and how
        many files will be needed */
@@ -886,6 +902,42 @@ void MakeDataFile( IL *headptr, char *datafile, int data ) {
     } else
         remove( datafile );
     return;
+}
+
+int FormatMaskedToBuffer( IL *headptr, char *seq_one_based, unsigned int seq_len,
+  const char *seq_name, TollerBuf *out ) {
+    IL *         lpointer;
+    int          masker;
+    unsigned int pos;
+
+    for ( lpointer = headptr; lpointer != NULL; lpointer = lpointer->next ) {
+        for ( masker = lpointer->first; masker <= lpointer->last; masker++ )
+            seq_one_based[masker] = 'N';
+    }
+
+    if ( toller_buf_reserve( out, strlen( seq_name ) + seq_len + ( seq_len / 60u ) + 8u ) != 0 )
+        return -1;
+    if ( toller_buf_printf( out, ">%s\n", seq_name ) != 0 )
+        return -1;
+
+    pos = 1u;
+    while ( pos <= seq_len ) {
+        unsigned int chunk = seq_len - pos + 1u;
+        if ( chunk >= 60u ) {
+            if ( toller_buf_append( out, seq_one_based + pos, 60u ) != 0 )
+                return -1;
+            if ( toller_buf_putc( out, '\n' ) != 0 )
+                return -1;
+            pos += 60u;
+        } else {
+            if ( toller_buf_append( out, seq_one_based + pos, chunk ) != 0 )
+                return -1;
+            pos += chunk;
+        }
+    }
+    if ( toller_buf_append( out, "\n\n", 2u ) != 0 )
+        return -1;
+    return 0;
 }
 
 void MakeMaskedFile( IL *headptr, int masked, char *Sequence, char *maskfile ) {

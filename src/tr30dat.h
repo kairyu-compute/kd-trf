@@ -2,7 +2,11 @@
 Tandem Repeats Finder
 Copyright (C) 1999-2020 Gary Benson
 
-This file is part of the Tandem Repeats Finder (TRF) program.
+Modified in TollerTR 0.1.0rc1 (2026): portable C11/ARM64/x86_64 compilation,
+on-demand DP matrix growth, multi-process multi-contig execution (-T/--threads),
+Advisory --memory-budget, and native libdeflate/zlib .fa.gz input support.
+
+This file is part of TollerTR, a modified version of Tandem Repeats Finder (TRF).
 
 TRF is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
@@ -52,14 +56,14 @@ int counterInSeq = 0;
 #endif
 
 #ifdef UNIXCONSOLE
-#define _MAX_PATH 260
+#define _MAX_PATH 4096
 #elif defined( UNIXGUI )
 
 /* it is possible to do a windows GTK+ version */
 #if !defined( _WIN32 )
-#define _MAX_PATH 260  /* max. length of full pathname */
-#define _MAX_DIR 260   /* max. length of path component */
-#define _MAX_FNAME 260 /* max. length of file name component */
+#define _MAX_PATH 4096 /* max. length of full pathname */
+#define _MAX_DIR 4096  /* max. length of path component */
+#define _MAX_FNAME 4096 /* max. length of file name component */
 #define _MAX_EXT 260   /* max. length of extension component */
 #endif
 
@@ -68,11 +72,13 @@ int counterInSeq = 0;
 /* all include  libraries */
 #include <stdio.h>
 #include <stddef.h> /* has size_t definition */
+#include <stdint.h>
 #include <stdlib.h> /* has calloc definition */
 #include <ctype.h>  /* includes toupper(c) */
 #include <string.h> /* includes strncat() */
 #include <math.h>   /* for ceil function */
 #include <stdarg.h> /* for trf_message() function */
+#include "toller_io.h"
 
 #define versionstring "4.09"
 
@@ -300,13 +306,20 @@ struct distancelistelement {
 /* This function may be called multiple times (for different match/mismatch
  * scores) */
 int *SM = NULL;
-#define match( a, b ) ( SM[256 * ( ( a ) ) + ( b )] )
+#define match( a, b ) ( SM[256 * ( (unsigned char)( a ) ) + ( (unsigned char)( b ) )] )
 
-#define fill_align_pair( c1, c2, l, i, j ) \
-    AlignPair.textprime[l]  = c1;          \
-    AlignPair.textsecnd[l]  = c2;          \
-    AlignPair.indexprime[l] = i;           \
-    AlignPair.indexsecnd[l] = j
+size_t AlignPair_cap = 0u;
+void   toller_alignpair_grow( size_t need );
+
+#define fill_align_pair( c1, c2, l, i, j )                                \
+    do {                                                                  \
+        if ( __builtin_expect( (size_t)( l ) >= AlignPair_cap, 0 ) )      \
+            toller_alignpair_grow( (size_t)( l ) + 1u );                  \
+        AlignPair.textprime[l]  = ( c1 );                                 \
+        AlignPair.textsecnd[l]  = ( c2 );                                 \
+        AlignPair.indexprime[l] = ( i );                                  \
+        AlignPair.indexsecnd[l] = ( j );                                  \
+    } while ( 0 )
 
 #define max( a, b ) ( ( ( a ) >= ( b ) ) ? ( a ) : ( b ) )
 #define min( a, b ) ( ( ( a ) <= ( b ) ) ? ( a ) : ( b ) )
@@ -343,6 +356,9 @@ typedef struct {
     int          ngs;
     int          use_stdin;
     unsigned int maxwraplength;
+    int          threads;
+    uint64_t     memory_budget_bytes;
+    int          quiet_progress;
 
     char inputfilename[_MAX_PATH]; /* constant defined in stdlib */
     char outputprefix[_MAX_PATH];
@@ -366,12 +382,20 @@ TRFPARAMSET paramset; /* this global controls the algorithm */
 /* int Bandcenter[MAXWRAPLENGTH+1]; */
 int *Bandcenter = NULL;
 
-/* version 2A changes this */
-/* int S[MAXWRAPLENGTH+1][MAXDISTANCE+1];*/
-/* int Up[MAXDISTANCE+1], Diag[MAXDISTANCE+1];*/
+/* On-demand chunked DP matrix state (TollerTR 0.1.0rc1) */
+unsigned int S_alloc_rows = 0u;
+int        **S_chunks     = NULL;
+size_t       S_num_chunks = 0u;
+size_t       S_chunks_cap = 0u;
 
 /* int S[MAXWRAPLENGTH+1][MAXBANDWIDTH+1];*/
 int **S;
+
+void toller_dp_init( unsigned int maxwrap );
+void toller_dp_ensure_row( unsigned int r );
+void toller_dp_free( void );
+void toller_alignpair_init( void );
+void toller_alignpair_free( void );
 
 int Up[MAXBANDWIDTH + 1], Diag[MAXBANDWIDTH + 1];
 /* version 2A adds max3 and max2 */
@@ -469,6 +493,8 @@ int print_flanking = 0;
 #define CTRL_NOTHINGPROCESSED -3
 
 /* the following structure is used to pass a sequence to the algorithm */
+#ifndef TOLLER_FASTASEQ_DEFINED
+#define TOLLER_FASTASEQ_DEFINED
 #define MAXSEQNAMELEN 200
 
 typedef struct {
@@ -480,6 +506,7 @@ typedef struct {
     char *       sequence;
 
 } FASTASEQUENCE;
+#endif
 
 void trf_message( char *format, ... ) {
 

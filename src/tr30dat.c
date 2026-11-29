@@ -2,7 +2,12 @@
 Tandem Repeats Finder
 Copyright (C) 1999-2020 Gary Benson
 
-This file is part of the Tandem Repeats Finder (TRF) program.
+Modified in TollerTR 0.1.0rc1 (2026): on-demand chunked DP matrix and AlignPair
+growth, stack-local scratch rows for non-traceback passes, bitmask tuple hashing
+and lookup-table ACGT classification, branch-light modulo elimination, static
+const statistical tables, and strict C11 prototype/subscript cleanups.
+
+This file is part of TollerTR, a modified version of Tandem Repeats Finder (TRF).
 
 TRF is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
@@ -55,10 +60,145 @@ new1Darrayfunc(int,newAlignPairindex,length)
 
 new1Darrayfunc(int,newTags,length)
 
+#define TOLLER_S_CHUNK_ROWS 4096u
+#define TOLLER_ALIGNPAIR_INIT_CAP 16384u
+
+static void toller_dp_alloc_more(unsigned int need_rows)
+{
+	unsigned int limit = maxwraplength + 1u;
+	if (need_rows > limit) need_rows = limit;
+	while (S_alloc_rows < need_rows)
+	{
+		unsigned int rem = limit - S_alloc_rows;
+		unsigned int chunk_rows = (rem < TOLLER_S_CHUNK_ROWS) ? rem : TOLLER_S_CHUNK_ROWS;
+		unsigned int new_total = S_alloc_rows + chunk_rows;
+		int *chunk;
+		int **new_S;
+		int *new_bc;
+		unsigned int k;
+
+		if (S_num_chunks == S_chunks_cap)
+		{
+			size_t new_cap = (S_chunks_cap == 0u) ? 16u : S_chunks_cap * 2u;
+			int **tmp = (int **)realloc(S_chunks, new_cap * sizeof(int *));
+			if (tmp == NULL) { trf_message("\ntoller_dp_alloc_more: Out of memory!"); exit(-1); }
+			S_chunks = tmp;
+			S_chunks_cap = new_cap;
+		}
+		chunk = (int *)calloc((size_t)chunk_rows * (MAXBANDWIDTH + 1u), sizeof(int));
+		if (chunk == NULL) { trf_message("\ntoller_dp_alloc_more: Out of memory!"); exit(-1); }
+		new_S = (int **)realloc(S, (size_t)new_total * sizeof(int *));
+		if (new_S == NULL) { free(chunk); trf_message("\ntoller_dp_alloc_more: Out of memory!"); exit(-1); }
+		S = new_S;
+		new_bc = (int *)realloc(Bandcenter, (size_t)new_total * sizeof(int));
+		if (new_bc == NULL) { free(chunk); trf_message("\ntoller_dp_alloc_more: Out of memory!"); exit(-1); }
+		Bandcenter = new_bc;
+		memset(Bandcenter + S_alloc_rows, 0, (size_t)chunk_rows * sizeof(int));
+
+		S_chunks[S_num_chunks++] = chunk;
+		for (k = 0u; k < chunk_rows; k++)
+		{
+			S[S_alloc_rows + k] = chunk + (size_t)k * (MAXBANDWIDTH + 1u);
+		}
+		S_alloc_rows = new_total;
+	}
+}
+
+void toller_dp_init(unsigned int maxwrap)
+{
+	unsigned int init_rows = maxwrap + 1u;
+	if (init_rows > TOLLER_S_CHUNK_ROWS) init_rows = TOLLER_S_CHUNK_ROWS;
+	S = NULL;
+	Bandcenter = NULL;
+	S_chunks = NULL;
+	S_num_chunks = 0u;
+	S_chunks_cap = 0u;
+	S_alloc_rows = 0u;
+	toller_dp_alloc_more(init_rows);
+	S[0][0] = 1;
+}
+
+void toller_dp_ensure_row(unsigned int r)
+{
+	if (r >= S_alloc_rows)
+	{
+		toller_dp_alloc_more(r + 1u);
+	}
+}
+
+void toller_dp_free(void)
+{
+	size_t i;
+	for (i = 0u; i < S_num_chunks; i++)
+	{
+		free(S_chunks[i]);
+	}
+	free(S_chunks);
+	free(S);
+	free(Bandcenter);
+	S_chunks = NULL;
+	S = NULL;
+	Bandcenter = NULL;
+	S_num_chunks = 0u;
+	S_chunks_cap = 0u;
+	S_alloc_rows = 0u;
+}
+
+void toller_alignpair_init(void)
+{
+	size_t init_cap = TOLLER_ALIGNPAIR_INIT_CAP;
+	AlignPair.textprime  = (char *)calloc(init_cap, sizeof(char));
+	AlignPair.textsecnd  = (char *)calloc(init_cap, sizeof(char));
+	AlignPair.indexprime = (int *)calloc(init_cap, sizeof(int));
+	AlignPair.indexsecnd = (int *)calloc(init_cap, sizeof(int));
+	if (!AlignPair.textprime || !AlignPair.textsecnd ||
+	    !AlignPair.indexprime || !AlignPair.indexsecnd)
+	{
+		trf_message("\ntoller_alignpair_init: Out of memory!");
+		exit(-1);
+	}
+	AlignPair_cap = init_cap;
+}
+
+void toller_alignpair_grow(size_t need)
+{
+	size_t new_cap = AlignPair_cap ? AlignPair_cap : TOLLER_ALIGNPAIR_INIT_CAP;
+	char *tp, *ts;
+	int *ip, *is;
+	while (new_cap < need) new_cap *= 2u;
+	tp = (char *)realloc(AlignPair.textprime, new_cap * sizeof(char));
+	ts = (char *)realloc(AlignPair.textsecnd, new_cap * sizeof(char));
+	ip = (int *)realloc(AlignPair.indexprime, new_cap * sizeof(int));
+	is = (int *)realloc(AlignPair.indexsecnd, new_cap * sizeof(int));
+	if (!tp || !ts || !ip || !is)
+	{
+		trf_message("\ntoller_alignpair_grow: Out of memory!");
+		exit(-1);
+	}
+	AlignPair.textprime  = tp;
+	AlignPair.textsecnd  = ts;
+	AlignPair.indexprime = ip;
+	AlignPair.indexsecnd = is;
+	AlignPair_cap        = new_cap;
+}
+
+void toller_alignpair_free(void)
+{
+	free(AlignPair.textprime);
+	free(AlignPair.textsecnd);
+	free(AlignPair.indexprime);
+	free(AlignPair.indexsecnd);
+	AlignPair.textprime  = NULL;
+	AlignPair.textsecnd  = NULL;
+	AlignPair.indexprime = NULL;
+	AlignPair.indexsecnd = NULL;
+	AlignPair_cap        = 0u;
+}
+
 
 	/*******************************************************************/
 
-int d_range(int d) 
+static inline int d_range(int d) 
 {
 	return((int)floor(2.3*sqrt(Pindel*d)));
 }
@@ -103,7 +243,7 @@ void init_sm(int match, int mismatch)
 
 /*******************************************************************/
 
-void init_index()
+void init_index(void)
 
 {
 	/* index has 256 entries so that finding the entries for A, C, G and T */
@@ -133,8 +273,7 @@ if(*pcurr>=maxscore)\
 {\
 	maxscore=*pcurr;\
 	minrealrow=realr;\
-	mincol=c;\
-	/***6/9/05 G. Benson***/ mincolbandcenter=Bandcenter[r];\
+	/***6/9/05 G. Benson***/ mincolbandcenter=curr_bc;\
 	/*** 6/14/05 G. Benson ***/ mincolposition=i;\
 }
 
@@ -170,6 +309,24 @@ if(*pcurr>=maxscore)\
 /***************************** narrowbandwrap()  **************************/
 
 /*******************************************************************/
+static inline int toller_max4(int a, int b, int c, int d)
+{
+	int m1 = (a >= b) ? a : b;
+	int m2 = (c >= d) ? c : d;
+	return (m1 >= m2) ? m1 : m2;
+}
+
+static inline int toller_max3(int a, int b, int c)
+{
+	int m = (a >= b) ? a : b;
+	return (m >= c) ? m : c;
+}
+
+static inline int toller_max2(int a, int b)
+{
+	return (a >= b) ? a : b;
+}
+
 void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward, 
 		int option,int tuplesize)
 
@@ -178,27 +335,24 @@ void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward,
 
 /* started Feb. 7 1997 */
 {
-	int g;
-	register int *pup, *pdiag, *pcurr,pleft;
 	int c,realr,end_of_trace,
-	    maxscore,maxrow,maxcol,mincol;
-	int maxrealrow, minrealrow;
+	    maxscore,maxrow=0,maxcol=0;
+	int maxrealrow=0, minrealrow=start;
 	char currchar;
+	const int *sm_row;
+	int srow[MAXBANDWIDTH + 1];
+	int prev_bc, curr_bc;
 	int w,matches_in_diagonal,matchatmax_col,i,k,maxrowscore,
 	    lastmatchatmax_col,match_yes_no;
 	/*** 6/9/05 G. Benson ***/ 
-	int mincolbandcenter,zeroat,mincolposition;
+	int mincolbandcenter=0,zeroat,mincolposition=0;
 	/* Feb 16, 2016 Yozen */
 	unsigned int r;
-
-	/* G. Benson */
-	/* 1/26/10 */
-	/* change MAXWRAPLENGTH to MAXWRAPLENGTHCONST so MAXWRAPLENGTH can be used as an int */
-	/* int Bandcenter[MAXWRAPLENGTH+1]; */
-	// if (Bandcenter == NULL) {
-	// 	Bandcenter = calloc(maxwraplength+1, sizeof(*Bandcenter));
-	// }
-	/* Bandcenter init removed by Yozen on Feb 16, 2016. */
+	const int delta = Delta;
+	const int alpha = Alpha;
+	const char * const ec = EC;
+	int * const diag_arr = Diag;
+	int * const up_arr   = Up;
 
 	w=bandradius;
 	if(MAXBANDWIDTH<2*w+1)
@@ -210,55 +364,42 @@ void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward,
 
 	/* fill EC */
 	if(option==WITHCONSENSUS)
-		for(g=0;g<size;g++) EC[g]=Consensus.pattern[g];
+		memcpy(EC, Consensus.pattern, (size_t)size);
 	else
-		for(g=0;g<size;g++) EC[g]=Sequence[start-size+g+1];
+		memcpy(EC, Sequence + start - size + 1, (size_t)size);
 
 	/* backward wdp */
 	maxscore=0;
 	realr=start+1;
 	r=maxwraplength;
-	Bandcenter[r]=0;
+	curr_bc=0;
+	prev_bc=0;
 	matches_in_diagonal=0;
 	matchatmax_col=-2;
 
-	pcurr=&S[r][0];
-	pdiag=&Diag[0];
-	pup=&Up[0];
-
-
-
-
-	/* 3/14/05 gary benson -- reverse direction */
-	/* change zeroth row values to put in -1000 in unreachable cells
-	   and gap penalty in cells beyond start location */
-
-
 	for (i=0;i<=w;i++)
 	{
-		*pup=(*pdiag=(*pcurr=0+Delta*(w-i)))+ Delta;
-		pup++;
-		pdiag++;
-		pcurr++;
+		int v = delta*(w-i);
+		srow[i] = v;
+		diag_arr[i] = v;
+		up_arr[i] = v + delta;
 	}
 
 	for (i=w+1;i<=2*w;i++)
 	{
-		*pup=(*pdiag=(*pcurr=-1000))+ Delta;
-		pup++;
-		pdiag++;
-		pcurr++;
+		srow[i] = -1000;
+		diag_arr[i] = -1000;
+		up_arr[i] = -1000 + delta;
 	}
 
-
-
-
-
 	/* backwards */
-
-	end_of_trace=FALSE;  
+	end_of_trace=FALSE;
 	while ((!end_of_trace) && (realr>1) && (r>0))
 	{
+		int pleft = -1000;
+		int * restrict pcurr = &srow[2*w];
+		int check_zero;
+
 		r--;
 		realr--;
 		Rows++;
@@ -266,99 +407,219 @@ void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward,
 		lastmatchatmax_col=matchatmax_col;
 		end_of_trace=TRUE;
 		currchar=Sequence[realr];
-		pcurr=&S[r][2*w];
-		pleft=-1000;
+		sm_row=SM+256*(unsigned char)currchar;
+		check_zero = (realr <= start - size);
+		prev_bc=curr_bc;
 
 		if(matches_in_diagonal>=tuplesize)
 		{
-			/* recenter band */
-			Bandcenter[r]=(matchatmax_col-1+size)%size;
+			curr_bc=(matchatmax_col-1+size)%size;
 		}
 		else
 		{
-
-			/* don't recenter */
-			Bandcenter[r]=(Bandcenter[r+1]-1+size)%size;
+			curr_bc=(prev_bc-1+size)%size;
 		}
 
-		/* change of bandcenter determines which inputs go into which
-		   cells */
-
-		k=(Bandcenter[r]-Bandcenter[r+1]+size)%size;
+		k=(curr_bc-prev_bc+size)%size;
 		if(size-k<=k) k=-(size-k);
-		c=(Bandcenter[r]+w)%size;
+		c=(curr_bc+w)%size;
 		if(k<=-1)           /* band shifts left */
 		{
+			const int * restrict pdiag;
+			const int * restrict pup;
 			k=-k;
-			pdiag=&Diag[2*w-k+1];
-			pup=&Up[2*w-k];
+			pdiag=&diag_arr[2*w-k+1];
+			pup=&up_arr[2*w-k];
 			for(i=2*w;i>=k;i--)
 			{
-				*pdiag+=(match_yes_no=match(currchar,EC[c]));
-				pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-				test_trace_and_backwards_maxscore;
-				test_maxrowscore_with_match;
+				int dv, val;
+				match_yes_no = sm_row[(unsigned char)ec[c]];
+				dv = *pdiag + match_yes_no;
+				val = toller_max4(0, dv, *pup, pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+					} else {
+						pleft = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					pleft = val + delta;
+					end_of_trace = FALSE;
+				}
+				*pcurr = val;
+				if (val >= maxscore) {
+					maxscore = val;
+					minrealrow = realr;
+					mincolbandcenter = curr_bc;
+					mincolposition = i;
+				}
+				if (val > maxrowscore) {
+					maxrowscore = val;
+					matchatmax_col = (val == dv && match_yes_no == alpha) ? c : -2;
+				}
 				pcurr--;
 				pdiag--;
 				pup--;
-				c=(c-1+size)%size;
+				if(--c<0) c=size-1;
 			}
 			i=k-1;
-			*pdiag+=(match_yes_no=match(currchar,EC[c]));
-			pleft=(*pcurr=max3(0,*pdiag,pleft))+Delta;
-			test_trace_and_backwards_maxscore;
-			test_maxrowscore_with_match;
+			{
+				int dv, val;
+				match_yes_no = sm_row[(unsigned char)ec[c]];
+				dv = *pdiag + match_yes_no;
+				val = toller_max3(0, dv, pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+					} else {
+						pleft = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					pleft = val + delta;
+					end_of_trace = FALSE;
+				}
+				*pcurr = val;
+				if (val >= maxscore) {
+					maxscore = val;
+					minrealrow = realr;
+					mincolbandcenter = curr_bc;
+					mincolposition = i;
+				}
+				if (val > maxrowscore) {
+					maxrowscore = val;
+					matchatmax_col = (val == dv && match_yes_no == alpha) ? c : -2;
+				}
+			}
 			pcurr--;
-			c=(c-1+size)%size;
+			if(--c<0) c=size-1;
 			for(i=k-2;i>=0;i--)
 			{
-				pleft=(*pcurr=max2(0,pleft))+Delta;
-				test_trace_and_backwards_maxscore;
-				test_maxrowscore_without_match;
+				int val = toller_max2(0, pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+					} else {
+						pleft = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					pleft = val + delta;
+					end_of_trace = FALSE;
+				}
+				*pcurr = val;
+				if (val >= maxscore) {
+					maxscore = val;
+					minrealrow = realr;
+					mincolbandcenter = curr_bc;
+					mincolposition = i;
+				}
+				if (val > maxrowscore) matchatmax_col = -2;
 				pcurr--;
-				c=(c-1+size)%size;
+				if(--c<0) c=size-1;
 			}
 		}
 		else            /* band shifts right */
 		{
-			pdiag=&Diag[2*w];
-			pup=&Up[2*w];
+			const int * restrict pdiag = &diag_arr[2*w];
+			const int * restrict pup   = &up_arr[2*w];
 			for(i=2*w;i>=2*w-k+1;i--)
 			{
-				pleft=(*pcurr=max2(0,pleft))+Delta;
-				test_trace_and_backwards_maxscore;
-				test_maxrowscore_without_match;
+				int val = toller_max2(0, pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+					} else {
+						pleft = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					pleft = val + delta;
+					end_of_trace = FALSE;
+				}
+				*pcurr = val;
+				if (val >= maxscore) {
+					maxscore = val;
+					minrealrow = realr;
+					mincolbandcenter = curr_bc;
+					mincolposition = i;
+				}
+				if (val > maxrowscore) matchatmax_col = -2;
 				pcurr--;
-				c=(c-1+size)%size;
+				if(--c<0) c=size-1;
 			}
 			i=2*w-k;
-			pleft=(*pcurr=max3(0,*pup,pleft))+Delta;
-			test_trace_and_backwards_maxscore;
-			test_maxrowscore_without_match;
+			{
+				int val = toller_max3(0, *pup, pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+					} else {
+						pleft = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					pleft = val + delta;
+					end_of_trace = FALSE;
+				}
+				*pcurr = val;
+				if (val >= maxscore) {
+					maxscore = val;
+					minrealrow = realr;
+					mincolbandcenter = curr_bc;
+					mincolposition = i;
+				}
+				if (val > maxrowscore) matchatmax_col = -2;
+			}
 			pcurr--;
 			pup--;
-			c=(c-1+size)%size;
+			if(--c<0) c=size-1;
 			for(i=2*w-k-1;i>=0;i--)
 			{
-				*pdiag+=(match_yes_no=match(currchar,EC[c]));
-				pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-				test_trace_and_backwards_maxscore;
-				test_maxrowscore_with_match;
+				int dv, val;
+				match_yes_no = sm_row[(unsigned char)ec[c]];
+				dv = *pdiag + match_yes_no;
+				val = toller_max4(0, dv, *pup, pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+					} else {
+						pleft = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					pleft = val + delta;
+					end_of_trace = FALSE;
+				}
+				*pcurr = val;
+				if (val >= maxscore) {
+					maxscore = val;
+					minrealrow = realr;
+					mincolbandcenter = curr_bc;
+					mincolposition = i;
+				}
+				if (val > maxrowscore) {
+					maxrowscore = val;
+					matchatmax_col = (val == dv && match_yes_no == alpha) ? c : -2;
+				}
 				pcurr--;
 				pdiag--;
 				pup--;
-				c=(c-1+size)%size;
+				if(--c<0) c=size-1;
 			}
 		}
-		pcurr=&S[r][0];
-		pdiag=&Diag[0];
-		pup=&Up[0];
 		for (i=0;i<=2*w;i++)
 		{
-			*pup=(*pdiag=*pcurr)+Delta;
-			pcurr++;
-			pdiag++;
-			pup++;
+			int v = srow[i];
+			diag_arr[i] = v;
+			up_arr[i] = v + delta;
 		}
 		if((matchatmax_col-lastmatchatmax_col+size)%size==size-1)
 			matches_in_diagonal++;
@@ -379,7 +640,6 @@ void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward,
 
 		r=0;
 		realr=minrealrow-1;
-		/* mincol matches minrealrow in previous alignment above */
 
 		/*** 6/14/05 G. Benson ***/
 		/* modification version g */
@@ -387,25 +647,8 @@ void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward,
 		matches_in_diagonal=0;
 		matchatmax_col=-2;
 		maxscore=0;
-		pup=&Up[0];
-		pdiag=&Diag[0];
-		pcurr=&S[0][0];
 
-
-
-
-		/* 3/14/05 gary benson -- forward direction */
-		/* change zeroth row values to put in -1000 in unreachable cells
-		   and gap penalty in cells beyond start location */
-
-		/* initialize top row */
-
-		/*** 6/14/05 G. Benson ***/
-		/* set zero at mincol, not at bandcenter, which is now mincolbandcenter, 
-		   so that forward alignment starts out the same as backwards alignment ended. */ 
 		zeroat=mincolposition-w;
-
-
 
 		/* July 9, 20009, G. Benson */
 		/* widening the narrowband in the forward direction to catch alignments that don't return to correct start column */
@@ -418,134 +661,254 @@ void narrowbandwrap(int start, int size,int bandradius, int bandradiusforward,
 			exit(-1);
 		}
 
-		//	if((zeroat>w)||(zeroat<-w)) fprintf(stderr,"\nfound zeroat out of bounds");
-		/*** 6/14/05 G. Benson restore what was in all earlier versions ***/
-		for(i=0;i<w+zeroat;i++)
 		{
-			*pup=(*pdiag=(*pcurr=-1000))+Delta;
-			pup++;
-			pdiag++;
-			pcurr++;
+			int * restrict s0 = S[0];
+			for(i=0;i<w+zeroat;i++)
+			{
+				s0[i] = -1000;
+				diag_arr[i] = -1000;
+				up_arr[i] = -1000 + delta;
+			}
+			for(i=w+zeroat;i<=2*w;i++)
+			{
+				int v = delta*(i-(w+zeroat));
+				s0[i] = v;
+				diag_arr[i] = v;
+				up_arr[i] = v + delta;
+			}
 		}
 
-		/*** 6/9/05 G. Benson ***/
-		for(i=w+zeroat;i<=2*w;i++)
-		{
-			/*** 6/9/05 G. Benson ***/
-			*pup=(*pdiag=(*pcurr=0+Delta*(i-(w+zeroat))))+Delta;
-			pup++;
-			pdiag++;
-			pcurr++;
-		}
-
-
-
-
-		/* compute until end of trace */      
-		end_of_trace=FALSE;  
+		/* compute until end of trace */
+		end_of_trace=FALSE;
 		while ((!end_of_trace) && (realr<Length) && (r<maxwraplength))
 		{
+			int pleft = -1000;
+			int * restrict sr;
+			int * restrict pcurr;
+			int check_zero;
+
 			r++;
 			realr++;
 			Rows++;
+			if (__builtin_expect(r >= S_alloc_rows, 0))
+				toller_dp_ensure_row(r);
 			end_of_trace=TRUE;
 			maxrowscore=-1;
 			lastmatchatmax_col=matchatmax_col;
 			currchar=Sequence[realr];
-			pcurr=&S[r][0];
-			pleft=-1000;      /* don't use pleft for first entry */   
+			sm_row=SM+256*(unsigned char)currchar;
+			sr = S[r];
+			pcurr = sr;
+			check_zero = (realr >= start);
 
 			if(matches_in_diagonal>=tuplesize)
 			{
-				/* recenter band */
 				Bandcenter[r]=(matchatmax_col+1)%size;
 			}
 			else
 			{
-
-				/* don't recenter */
 				Bandcenter[r]=(Bandcenter[r-1]+1)%size;
 			}
-
-			/* change of bandcenter determines which inputs go into which
-			   cells */
 
 			k=(Bandcenter[r]-Bandcenter[r-1]+size)%size;
 			if(size-k<=k) k=-(size-k);
 			if(k>=1)          /* band shifts right */
 			{
-				pdiag=&Diag[k-1];
-				pup=&Up[k];
+				const int * restrict pdiag = &diag_arr[k-1];
+				const int * restrict pup   = &up_arr[k];
 				c=(Bandcenter[r]-w+size)%size;
 				for(i=0;i<=2*w-k;i++)
 				{
-					*pdiag+=(match_yes_no=match(currchar,EC[c]));
-					pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-					test_trace_and_forward_maxscore;
-					test_maxrowscore_with_match;
+					int dv, val;
+					match_yes_no = sm_row[(unsigned char)ec[c]];
+					dv = *pdiag + match_yes_no;
+					val = toller_max4(0, dv, *pup, pleft);
+					if (val == 0) {
+						if (check_zero) {
+							val = -1000;
+							pleft = -1000;
+						} else {
+							pleft = delta;
+							end_of_trace = FALSE;
+						}
+					} else {
+						pleft = val + delta;
+						end_of_trace = FALSE;
+					}
+					*pcurr = val;
+					if (val >= maxscore) {
+						maxscore = val;
+						maxrealrow = realr;
+						maxrow = r;
+						maxcol = c;
+					}
+					if (val > maxrowscore) {
+						maxrowscore = val;
+						matchatmax_col = (val == dv && match_yes_no == alpha) ? c : -2;
+					}
 					pcurr++;
 					pdiag++;
 					pup++;
-					c=(c+1)%size;
+					if(++c==size) c=0;
 				}
 				i=2*w-k+1;
-				*pdiag+=(match_yes_no=match(currchar,EC[c]));
-				pleft=(*pcurr=max3(0,*pdiag,pleft))+Delta;
-				test_trace_and_forward_maxscore;
-				test_maxrowscore_with_match;
+				{
+					int dv, val;
+					match_yes_no = sm_row[(unsigned char)ec[c]];
+					dv = *pdiag + match_yes_no;
+					val = toller_max3(0, dv, pleft);
+					if (val == 0) {
+						if (check_zero) {
+							val = -1000;
+							pleft = -1000;
+						} else {
+							pleft = delta;
+							end_of_trace = FALSE;
+						}
+					} else {
+						pleft = val + delta;
+						end_of_trace = FALSE;
+					}
+					*pcurr = val;
+					if (val >= maxscore) {
+						maxscore = val;
+						maxrealrow = realr;
+						maxrow = r;
+						maxcol = c;
+					}
+					if (val > maxrowscore) {
+						maxrowscore = val;
+						matchatmax_col = (val == dv && match_yes_no == alpha) ? c : -2;
+					}
+				}
 				pcurr++;
-				c=(c+1)%size; 
+				if(++c==size) c=0;
 				for(i=2*w-k+2;i<=2*w;i++)
 				{
-					pleft=(*pcurr=max2(0,pleft))+Delta;
-					test_trace_and_forward_maxscore;
-					test_maxrowscore_without_match;
+					int val = toller_max2(0, pleft);
+					if (val == 0) {
+						if (check_zero) {
+							val = -1000;
+							pleft = -1000;
+						} else {
+							pleft = delta;
+							end_of_trace = FALSE;
+						}
+					} else {
+						pleft = val + delta;
+						end_of_trace = FALSE;
+					}
+					*pcurr = val;
+					if (val >= maxscore) {
+						maxscore = val;
+						maxrealrow = realr;
+						maxrow = r;
+						maxcol = c;
+					}
+					if (val > maxrowscore) matchatmax_col = -2;
 					pcurr++;
-					c=(c+1)%size;
+					if(++c==size) c=0;
 				}
 			}
 			else          /* band shifts left */
 			{
+				const int * restrict pup   = &up_arr[0];
+				const int * restrict pdiag = &diag_arr[0];
 				k=-k;
 				c=(Bandcenter[r]-w+size)%size;
-				pup=&Up[0];
-				pdiag=&Diag[0];
 				for(i=0;i<=k-1;i++)
 				{
-					pleft=(*pcurr=max2(0,pleft))+Delta;
-					test_trace_and_forward_maxscore;
-					test_maxrowscore_without_match;
+					int val = toller_max2(0, pleft);
+					if (val == 0) {
+						if (check_zero) {
+							val = -1000;
+							pleft = -1000;
+						} else {
+							pleft = delta;
+							end_of_trace = FALSE;
+						}
+					} else {
+						pleft = val + delta;
+						end_of_trace = FALSE;
+					}
+					*pcurr = val;
+					if (val >= maxscore) {
+						maxscore = val;
+						maxrealrow = realr;
+						maxrow = r;
+						maxcol = c;
+					}
+					if (val > maxrowscore) matchatmax_col = -2;
 					pcurr++;
-					c=(c+1)%size;
+					if(++c==size) c=0;
 				}
 				i=k;
-				pleft=(*pcurr=max3(0,*pup,pleft))+Delta;
-				test_trace_and_forward_maxscore;
-				test_maxrowscore_without_match;
+				{
+					int val = toller_max3(0, *pup, pleft);
+					if (val == 0) {
+						if (check_zero) {
+							val = -1000;
+							pleft = -1000;
+						} else {
+							pleft = delta;
+							end_of_trace = FALSE;
+						}
+					} else {
+						pleft = val + delta;
+						end_of_trace = FALSE;
+					}
+					*pcurr = val;
+					if (val >= maxscore) {
+						maxscore = val;
+						maxrealrow = realr;
+						maxrow = r;
+						maxcol = c;
+					}
+					if (val > maxrowscore) matchatmax_col = -2;
+				}
 				pcurr++;
 				pup++;
-				c=(c+1)%size;
+				if(++c==size) c=0;
 				for(i=k+1;i<=2*w;i++)
 				{
-					*pdiag+=(match_yes_no=match(currchar,EC[c]));
-					pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-					test_trace_and_forward_maxscore;
-					test_maxrowscore_with_match;
+					int dv, val;
+					match_yes_no = sm_row[(unsigned char)ec[c]];
+					dv = *pdiag + match_yes_no;
+					val = toller_max4(0, dv, *pup, pleft);
+					if (val == 0) {
+						if (check_zero) {
+							val = -1000;
+							pleft = -1000;
+						} else {
+							pleft = delta;
+							end_of_trace = FALSE;
+						}
+					} else {
+						pleft = val + delta;
+						end_of_trace = FALSE;
+					}
+					*pcurr = val;
+					if (val >= maxscore) {
+						maxscore = val;
+						maxrealrow = realr;
+						maxrow = r;
+						maxcol = c;
+					}
+					if (val > maxrowscore) {
+						maxrowscore = val;
+						matchatmax_col = (val == dv && match_yes_no == alpha) ? c : -2;
+					}
 					pcurr++;
 					pdiag++;
 					pup++;
-					c=(c+1)%size;
+					if(++c==size) c=0;
 				}
 			}
-			pcurr=&S[r][0];
-			pdiag=&Diag[0];
-			pup=&Up[0];
 			for (i=0;i<=2*w;i++)
 			{
-				*pup=(*pdiag=*pcurr)+Delta;
-				pcurr++;
-				pdiag++;
-				pup++;
+				int v = sr[i];
+				diag_arr[i] = v;
+				up_arr[i] = v + delta;
 			}
 
 			if((matchatmax_col-lastmatchatmax_col+size)%size==1)
@@ -604,19 +967,23 @@ matchatmax_col=-2;
 void newwrap(int start, int size, int consensuspresent)
 
 {
-	int g;
-	register int *pup, *pdiag, *pcurr,pleft;
 	int adjlength,adjmone,c,realr,end_of_trace,
-	    maxscore,minrow,maxrow,maxcol,modstart,maxrealrow;
+	    maxscore,minrow=start,maxrow=0,maxcol=0,modstart,maxrealrow=0;
 	char currchar;
+	const int *sm_row;
+	int srow[MAXBANDWIDTH + 1];
 	/* Feb 16, 2016 Yozen */
 	unsigned int r;
+	const int delta = Delta;
+	const char * const ec = EC;
+	int * const diag_arr = Diag;
+	int * const up_arr   = Up;
 
 	/* fill EC */
 	if(consensuspresent)
-		for(g=0;g<size;g++) EC[g]=Consensus.pattern[g];
+		memcpy(EC, Consensus.pattern, (size_t)size);
 	else
-		for(g=0;g<size;g++) EC[g]=Sequence[start-size+g+1];
+		memcpy(EC, Sequence + start - size + 1, (size_t)size);
 
 
 	/* backward wdp */
@@ -626,244 +993,218 @@ void newwrap(int start, int size, int consensuspresent)
 
 	adjlength=size-1;
 	adjmone=adjlength-1;
-	pup=Up;
-	pdiag=Diag;
-	pcurr=&S[r][0];
 
 	for (c=0;c<size;c++)
 	{
-		*pup=(*pdiag=(*pcurr=maxscore))+ Delta;
-		pup++;
-		pdiag++;
-		pcurr++;
+		srow[c] = 0;
+		diag_arr[c] = 0;
+		up_arr[c] = delta;
 	}
 	/* backwards */
-	end_of_trace=FALSE;  
+	end_of_trace=FALSE;
 	while ((!end_of_trace) && (realr>1) && (r>0))
 	{
+		int pleft = delta;
+		int check_zero;
+
 		r--;
 		realr--;
 		Rows++;
 		currchar=Sequence[realr];
+		sm_row=SM+256*(unsigned char)currchar;
+		check_zero = (realr <= start - max(size, Min_Distance_Window));
 
-		pcurr=&S[r][adjlength];
-		pleft=Delta;        /* first pass. set S[r][0]=0 */
-		pdiag=&Diag[adjlength];
-		pup=&Up[adjlength];
 		for (c=adjlength;c>=0;c--)
 		{
-			*pdiag+=match(currchar,EC[c]);
-			pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-			pcurr--;
-			pdiag--;
-			pup--;
+			int dv = diag_arr[c] + sm_row[(unsigned char)ec[c]];
+			int val = toller_max4(0, dv, up_arr[c], pleft);
+			diag_arr[c] = dv;
+			srow[c] = val;
+			pleft = val + delta;
 		}
 
 		end_of_trace=TRUE;      /* setup for encountering a break in the trace */
-		/*second pass */
-		pcurr=&S[r][adjlength];
-		/* pleft set from first pass */
-		pdiag=&Diag[adjlength];
-		pup=&Up[adjlength];
+		/* second pass */
 		for (c=adjlength;c>=0;c--)
 		{
-			*pup=(pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta);
-			if((realr<=start-max(size,Min_Distance_Window))&&(*pcurr==0)) 
-				/* if (*pcurr==0) doesn't work with consensus */
-				*pup=pleft=*pcurr=-1000;
-			else
-				end_of_trace=FALSE;
-
-
-			/* 3/14/05 gary benson -- made >= to extend alignments as far as possible */ 
-			if (*pcurr>=maxscore)  /* test for maximum */
-			{
-				maxscore=*pcurr;
-				minrow=realr;
+			int val = toller_max4(0, diag_arr[c], up_arr[c], pleft);
+			if (val == 0) {
+				if (check_zero) {
+					val = -1000;
+					pleft = -1000;
+					up_arr[c] = -1000;
+				} else {
+					pleft = delta;
+					up_arr[c] = delta;
+					end_of_trace = FALSE;
+				}
+			} else {
+				int vd = val + delta;
+				pleft = vd;
+				up_arr[c] = vd;
+				end_of_trace = FALSE;
 			}
-			pcurr--;
-			pdiag--;
-			pup--;
-
-		}  
-		pcurr=&S[r][adjlength];
-		pdiag=&Diag[adjmone];
+			srow[c] = val;
+			if (val >= maxscore)
+			{
+				maxscore = val;
+				minrow = realr;
+			}
+		}
 		for (c=adjmone;c>=0;c--)
 		{
-			*pdiag=*pcurr;
-			pcurr--;
-			pdiag--;
+			diag_arr[c] = srow[c + 1];
 		}
-		Diag[adjlength]=*pcurr;
-
-
+		diag_arr[adjlength] = srow[0];
 	}
 	/***********************************/
 	r=0;
 	realr=start-1;
 
-	pup=Up;
-	pdiag=&Diag[0];
-	pcurr=&S[r][0];
-
-	/* initialize_scoring_array top row (*pcurr)*/
-	/* initialize diagonal branch (*pdiag) and up branch (*pup) */
 	for (c=0;c<size;c++)
 	{
-		*pup=(*pdiag=(*pcurr=maxscore))+ Delta;
-		pup++;
-		pdiag++;
-		pcurr++;
+		srow[c] = maxscore;
+		diag_arr[c] = maxscore;
+		up_arr[c] = maxscore + delta;
 	}
 
-	end_of_trace=FALSE;  
+	end_of_trace=FALSE;
 	while ((!end_of_trace) && (realr<Length) && (r<maxwraplength))
 	{
+		int pleft = delta;
+		int check_zero;
+
 		r++;
 		realr++;
 		Rows++;
 		currchar=Sequence[realr];
+		sm_row=SM+256*(unsigned char)currchar;
+		check_zero = (realr >= start);
 
-		pcurr=&S[r][0];
-		pleft=Delta;        /* first pass. S[r][adjlength]=0  */
-		pdiag=&Diag[0];
-		pup=&Up[0];
 		for (c=0;c<size;c++)
 		{
-			*pdiag+=match(currchar,EC[c]);
-			pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-			pcurr++;
-			pdiag++;
-			pup++;
+			int dv = diag_arr[c] + sm_row[(unsigned char)ec[c]];
+			int val = toller_max4(0, dv, up_arr[c], pleft);
+			diag_arr[c] = dv;
+			srow[c] = val;
+			pleft = val + delta;
 		}
-		end_of_trace=TRUE;      /* setup for encountering a break in the trace */
-		/*second pass */
-		pcurr=&S[r][0];
-		/* pleft set from first pass */
-		pdiag=&Diag[0];
-		pup=&Up[0];
+		end_of_trace=TRUE;
 		for (c=0;c<size;c++)
 		{
-			*pup=(pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta);
-			if((realr>=start)&&(*pcurr==0))
-				/* if (*pcurr==0) doesn't work with consensus */
-				*pup=pleft=*pcurr=-1000;
-			else
-				end_of_trace=FALSE;
-
-
-			/* 3/14/05 gary benson -- made >= to extend alignments as far as possible */ 
-			if (*pcurr>=maxscore)  /* test for maximum */
-			{
-				maxscore=*pcurr;
-				maxrow=realr;       /* ??? do we need this? */
+			int val = toller_max4(0, diag_arr[c], up_arr[c], pleft);
+			if (val == 0) {
+				if (check_zero) {
+					val = -1000;
+					pleft = -1000;
+					up_arr[c] = -1000;
+				} else {
+					pleft = delta;
+					up_arr[c] = delta;
+					end_of_trace = FALSE;
+				}
+			} else {
+				int vd = val + delta;
+				pleft = vd;
+				up_arr[c] = vd;
+				end_of_trace = FALSE;
 			}
-			pcurr++;
-			pdiag++;
-			pup++;
-
-		}  
-		pcurr=&S[r][0];
-		pdiag=&Diag[1];
+			srow[c] = val;
+			if (val >= maxscore)
+			{
+				maxscore = val;
+				maxrow = realr;
+			}
+		}
 		for (c=0;c<size;c++)
 		{
-			*pdiag=*pcurr;
-			pcurr++;
-			pdiag++;
+			diag_arr[c + 1] = srow[c];
 		}
-		Diag[0]=Diag[size];
-
-	}    
+		diag_arr[0] = diag_arr[size];
+	}
 
 	/* store last position scanned with this pattern */
-
 	Wrapend=realr;
 
 	/* redo for an accurate alignment if score is big enough to report */
 	Reportmin=0;
 	if (maxscore>=Reportmin)
 	{
+		int * restrict s0 = S[0];
 
 		r=0;
 		modstart=start+1;
-		realr=minrow-size-1;    /* go back at least one additional pattern */
-		if (realr<0) realr=0;   /* length in case of misalignment in */
-		/* backwards scan due to starting with */
-		/* maxscore in every column */
+		realr=minrow-size-1;
+		if (realr<0) realr=0;
 		maxscore=0;
-		/****/
-		pup=Up;
-		pdiag=&Diag[0];
-		pcurr=&S[r][0];
 
-		/* initialize_scoring_array top row (*pcurr)*/
-		/* initialize diagonal branch (*pdiag) and up branch (*pup) */
 		for (c=0;c<size;c++)
 		{
-			*pup=(*pdiag=(*pcurr=maxscore))+ Delta;
-			pup++;
-			pdiag++;
-			pcurr++;
+			s0[c] = 0;
+			diag_arr[c] = 0;
+			up_arr[c] = delta;
 		}
 
-		end_of_trace=FALSE;  
+		end_of_trace=FALSE;
 		while ((!end_of_trace) && (realr<Length) && (r<maxwraplength))
 		{
+			int pleft = delta;
+			int * restrict sr;
+			int check_zero;
+
 			r++;
 			realr++;
 			Rows++;
+			if (__builtin_expect(r >= S_alloc_rows, 0))
+				toller_dp_ensure_row(r);
 			currchar=Sequence[realr];
+			sm_row=SM+256*(unsigned char)currchar;
+			sr = S[r];
+			check_zero = (realr >= modstart);
 
-			pcurr=&S[r][0];
-			pleft=Delta;      /* first pass. S[r][adjlength]=0  */
-			pdiag=&Diag[0];
-			pup=&Up[0];
 			for (c=0;c<size;c++)
 			{
-				*pdiag+=match(currchar,EC[c]);
-				pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta;
-				pcurr++;
-				pdiag++;
-				pup++;
+				int dv = diag_arr[c] + sm_row[(unsigned char)ec[c]];
+				int val = toller_max4(0, dv, up_arr[c], pleft);
+				diag_arr[c] = dv;
+				sr[c] = val;
+				pleft = val + delta;
 			}
-			end_of_trace=TRUE;    /* setup for encountering a break in the trace */
-			/*second pass */
-			pcurr=&S[r][0];
-			/* pleft set from first pass */
-			pdiag=&Diag[0];
-			pup=&Up[0];
+			end_of_trace=TRUE;
 			for (c=0;c<size;c++)
 			{
-				*pup=(pleft=(*pcurr=max4(0,*pdiag,*pup,pleft))+Delta);
-				if ((realr>=modstart)
-						&&(*pcurr==0))
-				{*pup=pleft=*pcurr=-1000;}
-				else
-					end_of_trace=FALSE;
-
-				if (*pcurr>maxscore)    /* test for maximum */
-				{
-					maxscore=*pcurr;
-					maxrealrow=realr; 
-					maxrow=r;
-					maxcol=c;
+				int val = toller_max4(0, diag_arr[c], up_arr[c], pleft);
+				if (val == 0) {
+					if (check_zero) {
+						val = -1000;
+						pleft = -1000;
+						up_arr[c] = -1000;
+					} else {
+						pleft = delta;
+						up_arr[c] = delta;
+						end_of_trace = FALSE;
+					}
+				} else {
+					int vd = val + delta;
+					pleft = vd;
+					up_arr[c] = vd;
+					end_of_trace = FALSE;
 				}
-				pcurr++;
-				pdiag++;
-				pup++;
-
-			}  
-			pcurr=&S[r][0];
-			pdiag=&Diag[1];
+				sr[c] = val;
+				if (val > maxscore)
+				{
+					maxscore = val;
+					maxrealrow = realr;
+					maxrow = r;
+					maxcol = c;
+				}
+			}
 			for (c=0;c<size;c++)
 			{
-				*pdiag=*pcurr;
-				pcurr++;
-				pdiag++;
+				diag_arr[c + 1] = sr[c];
 			}
-			Diag[0]=Diag[size];
-
-		}          
+			diag_arr[0] = diag_arr[size];
+		}
 	}
 
 	if(Criteria_print)trf_message("   DWPlength:%d",realr-(minrow-size+1)+1);
@@ -1086,7 +1427,7 @@ int search_for_distance_match_in_distanceseenarray(int distance,int start)
 /*******************************************************************/
 /*******************************************************************/
 /*******************************************************************/
-void init_distanceseenlist()
+void init_distanceseenlist(void)
 {
 	Distanceseenlist->next=NULL;
 }
@@ -1094,7 +1435,7 @@ void init_distanceseenlist()
 /*******************************************************************/
 /*******************************************************************/
 
-void free_distanceseenlist()
+void free_distanceseenlist(void)
 {
 	struct distancelistelement *entry, *entrylast;
 	entry=Distanceseenlist->next;
@@ -1629,7 +1970,7 @@ void get_pair_alignment_with_copynumber(int size)
 /*******************************************************************/
 
 
-void reverse()
+void reverse(void)
 
 	/* reverses the alignment in AlignPair */
 
@@ -2176,7 +2517,7 @@ struct distanceentry *_DistanceEntries;
 
 /****************************************************/
 
-struct distancelist *new_distancelist()
+struct distancelist *new_distancelist(void)
 {
 	int g,N,K;
 	struct distanceentry *ptr;
@@ -2218,73 +2559,58 @@ void clear_distancelist(struct distancelist *objptr)
 		objptr[g].nummatches=0;
 	}
 }
-void init_links()
+void init_links(void)
 {
 	Distance[0].linkup=MAXDISTANCE+1;
 }
 
-void add_tuple_match_to_Distance_entry(int location, int size, int d,
+static inline void add_tuple_match_to_Distance_entry(int location, int size, int d,
 		struct distancelist *objptr)
 {
-	int *lo, *hi;
-	int *z, *m;
-	int windowleftend, windowsize;
-	struct distancelist *list;
+	struct distancelist *list = &(objptr[d]);
+	struct distanceentry *entries = list->entry;
+	int windowsize = max(d, Min_Distance_Entries) + 1;
+	int hi = list->highindex;
+	int lo = list->lowindex;
+	int z  = list->numentries;
+	int m  = list->nummatches;
 
-	/* get distance window pointers */
-	windowsize=max(d,Min_Distance_Entries)+1; /* this value is used to */
-	/* mod the index to the */
-	/* entries.  The entries */
-	/* run from 0 to */
-	/* max(d,Min_Distance_Entries) */ 
-	list=&(objptr[d]);
-	hi=&(list->highindex);
-	lo=&(list->lowindex);
-	z=&(list->numentries);
-	m=&(list->nummatches);
-	if ((*z)!=0) /* there exist previous entries on this list */
+	if (z != 0)
 	{
-		/* first remove trailing entries, i.e., */
-		/* those with location<location-d or */
-		/* <location-Min_Distance_Window, whichever is further back */
-		windowleftend=min(location-d,location-Min_Distance_Window)+1;
-		/* note that preceding is based on Min_Distance_Window */
-		/* rather than Min_Distance_Entries */
-
-		while((list->entry[*lo].location<windowleftend)&&((*z)>0))
+		int windowleftend = min(location - d, location - Min_Distance_Window) + 1;
+		while (z > 0 && entries[lo].location < windowleftend)
 		{
-			(*z)--;
-			(*m)-=list->entry[*lo].size;
-			(*lo)++;
-			(*lo)%=windowsize;
+			z--;
+			m -= entries[lo].size;
+			if (++lo == windowsize) lo = 0;
 		}
-
+		list->lowindex = lo;
 	}
-	if(((*z)!=0)&&(list->entry[*hi].location==location-1)) 
-		/* there are still more entries and this is an adjacent tuple, */
-		/* just add on to last entry */
+	if (z != 0 && entries[hi].location == location - 1)
 	{
-		list->entry[*hi].location++;
-		list->entry[*hi].size++;
-		(*m)++;
+		entries[hi].location++;
+		entries[hi].size++;
+		m++;
 	}
-	else          /* need a new entry here */
+	else
 	{
-		(*z)++;
-		(*hi)++;
-		(*hi)%=windowsize;
-		list->entry[*hi].location=location;
-		list->entry[*hi].size=size;
-		(*m)+=size;
+		z++;
+		if (++hi == windowsize) hi = 0;
+		entries[hi].location = location;
+		entries[hi].size = size;
+		m += size;
+		list->highindex = hi;
 	}
+	list->numentries = z;
+	list->nummatches = m;
 }
 
 void link_Distance_window(int d)
 {
 
-	int t,f,h;
+	int t,f=0,h;
 	/* get next highest tag */
-	t=(int)ceil(d/TAGSEP);
+	t=d/TAGSEP;
 	if(Tag[t]<d)            /* Tag[t] is the largest index less or */
 		/* equal to (t)x(TAGSEP) that is linked */
 	{
@@ -2323,7 +2649,7 @@ void untag_Distance_window(int d, int linkdown)
 
 	int t;
 	/* get next highest tag */
-	t=(int)ceil(d/TAGSEP);
+	t=d/TAGSEP;
 	if(Tag[t]!=d) return;    /* Tag[t] is the largest index less or */
 	/* equal to (t)x(TAGSEP) that is linked */
 	else
@@ -2337,60 +2663,45 @@ void untag_Distance_window(int d, int linkdown)
 	}
 }
 
-int no_matches_so_unlink_Distance(int d, int location, 
+static inline int no_matches_so_unlink_Distance(int d, int location, 
 		struct distancelist *objptr)
 {
-	int *lo, *hi, g, h;
-	int *z, *m;
-	int windowleftend, windowsize;
-	struct distancelist *list;
+	struct distancelist *list = &(objptr[d]);
+	int z = list->numentries;
 
-	windowsize=max(d,Min_Distance_Entries)+1; /* this value is used to */
-	/* mod the index to the */
-	/* entries.  The entries */
-	/* run from 0 to */
-	/* max(d,Min_Distance_Entries) */ 
-
-	list=&(objptr[d]);
-	hi=&(list->highindex);
-	lo=&(list->lowindex);
-	z=&(list->numentries);
-	m=&(list->nummatches);
-	if ((*z)!=0) /* there exist previous entries on this list */
+	if (z != 0)
 	{
-		/* first remove trailing entries, i.e., */
-		/* those with location<location-d or */
-		/* <location-Min_Distance_Window, whichever is further back */
-		windowleftend=min(location-d,location-Min_Distance_Window)+1;
-		/* note that preceding is based on Min_Distance_Window */
-		/* rather than Min_Distance_Entries */
+		struct distanceentry *entries = list->entry;
+		int windowsize = max(d, Min_Distance_Entries) + 1;
+		int lo = list->lowindex;
+		int m  = list->nummatches;
+		int windowleftend = min(location - d, location - Min_Distance_Window) + 1;
 
-		while((list->entry[*lo].location<windowleftend)&&((*z)>0))
+		while (z > 0 && entries[lo].location < windowleftend)
 		{
-			(*z)--;
-			(*m)-=list->entry[*lo].size;
-			(*lo)++;
-			(*lo)%=windowsize;
-			if((*lo)>windowsize)trf_message("\n    no_matches; *lo:%d windowsize:%d",*lo,windowsize);
+			z--;
+			m -= entries[lo].size;
+			if (++lo == windowsize) lo = 0;
 		}
+		list->lowindex   = lo;
+		list->numentries = z;
+		list->nummatches = m;
 	}
-	if((*z)==0) /* no more matches, so unlink */
+	if (z == 0) /* no more matches, so unlink */
 	{
-		/* given a distance d with zero matches, unlink from list */
-		g=Distance[d].linkdown;
-		h=Distance[d].linkup;
+		int g = Distance[d].linkdown;
+		int h = Distance[d].linkup;
 
-		Distance[g].linkup=h;
-		if (h<=MAXDISTANCE) Distance[h].linkdown=g;
-		Distance[d].linked=FALSE;
+		Distance[g].linkup = h;
+		if (h <= MAXDISTANCE) Distance[h].linkdown = g;
+		Distance[d].linked = FALSE;
 
 		/* once unlinked, we must also untag if it is a tag */
-		untag_Distance_window(d,g);
+		untag_Distance_window(d, g);
 
-
-		return(1);
+		return 1;
 	}
-	return(0);  
+	return 0;
 }
 
 
@@ -2430,7 +2741,7 @@ int GetTopPeriods(char* pattern, int length, int* toparray)
 	for(i=0,end=length-2;i<=end;i++)
 	{
 		/* figure out tuple id */
-		tupid = Index[pattern[i]]*4+Index[pattern[i+1]];
+		tupid = Index[(unsigned char)pattern[i]]*4+Index[(unsigned char)pattern[i+1]];
 
 		/* record last occurence into history and update heads[] pointer */
 		history[i] = heads[tupid];
@@ -2523,7 +2834,7 @@ int multiples_criteria_4(int found_d)
 
 		for(g=0;g<length;g++)
 		{
-			comps[Index[pattern[g]]]++;
+			comps[Index[(unsigned char)pattern[g]]]++;
 		}
 		for(g=0;g<4;g++)
 		{
@@ -3291,7 +3602,7 @@ void init_and_fill_coin_toss_stats2000_with_4tuplesizes(void)
 	/* generated with the following parameters:
 	   0.800000, 0 0, 4 1, 5 30, 7 160 */
 	/* done */
-	int waitdata80[] = {0, 18, 18, 18, 18, 18, 18, 18, 18, 18,
+	static const int waitdata80[] = {0, 18, 18, 18, 18, 18, 18, 18, 18, 18,
 		18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19,
 		19, 19, 28, 28, 27, 28, 29, 28, 29, 28, 29, 28, 29, 29, 29, 29, 29, 30,
 		29, 29, 29, 30, 29, 30, 30, 30, 30, 30, 30, 30, 30, 30, 31, 31, 31, 31,
@@ -3406,7 +3717,7 @@ void init_and_fill_coin_toss_stats2000_with_4tuplesizes(void)
 
 	/* done */
 
-	int sumdata80[] = {0, 5,   5,   5,   5,   5,   5,
+	static const int sumdata80[] = {0, 5,   5,   5,   5,   5,   5,
 		5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,  
 		5,   5,   6,   6,   7,   8,   8,   9,   9,   6,   6,   7,   7,   7,   8,
 		8,   9,   9,  10,  10,  10,  11,  11,  12,  12,  13,  13,  14,  14, 
@@ -3555,7 +3866,7 @@ void init_and_fill_coin_toss_stats2000_with_4tuplesizes(void)
 	/* generated with the following parameters :
 	   0.750000, 3 1, 4 30, 5 44, 7 160 */
 	/* done */
-	int waitdata75[] = {0, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+	static const int waitdata75[] = {0, 15, 15, 15, 15, 15, 15, 15, 15, 15,
 		15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
 		15, 15, 25, 25, 25, 25, 25, 25, 26, 25, 26, 25, 26, 26, 26, 26, 37, 38,
 		39, 38, 38, 39, 39, 39, 40, 40, 40, 40, 40, 41, 41, 40, 41, 41, 40, 41,
@@ -3680,7 +3991,7 @@ void init_and_fill_coin_toss_stats2000_with_4tuplesizes(void)
 		100, 100, 101, 100, 100, 99, 100, 98, 100, 99, 100, 101, 100, 101, 103,
 		99, 100, 101, 100, 101, 101, 100};
 	/* done */
-	int sumdata75[] = {0, 5,   5,   5,   5,   5,  
+	static const int sumdata75[] = {0, 5,   5,   5,   5,   5,  
 		5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,   5,
 		6,   6,   7,   7,   8,   8,   9,   9,  10,   6,   6,   7,   7,   8,  
 		8,   8,   9,   9,  10,  10,  11,  11,  11,   7,   7,   7,   8,   8,   8,
@@ -3826,7 +4137,7 @@ void init_and_fill_coin_toss_stats2000_with_4tuplesizes(void)
 		565, 566, 566, 566, 567};
 
 	int g,d;
-	int *waitdata, *sumdata;
+	const int *waitdata, *sumdata;
 
 
 
@@ -3945,17 +4256,16 @@ extern void SetProgressBar(void);
 
 void newtupbo(void)
 {
-	int mintuplesize,maxtuplesize,build_entire_code,g,badcharindex;
-	int code,y,i,h,d,yy,j;
+	static const unsigned char is_acgt[256] = {
+		['A']=1, ['C']=1, ['G']=1, ['T']=1,
+		['a']=1, ['c']=1, ['g']=1, ['t']=1
+	};
+	int mintuplesize,maxtuplesize,build_entire_code,g,badcharindex=0;
+	int code=0,y,i,h,d,yy,j;
 	int found,progbarpos,percentincrease,onepercent;
-	double oldcopynumber;
 	int pass_multiples_test;
-
-	/* Moved here by Yozen on Feb 16, 2016.
-	Always initialize here. Freed at the end of this function.
-	maxwraplength has already been initialized in the calling
-	function, TRF */
-	Bandcenter = calloc(maxwraplength+1, sizeof(*Bandcenter));
+	int tuple_mask[MAXTUPLESIZES + 1];
+	int top_shift_mask;
 
 	/* Jan 27, 2006, Gelfand, changed to use Similarity Matrix to avoid N matching itself */
 	/* This function may be called multiple times (for different match/mismatch scores) */
@@ -3964,15 +4274,17 @@ void newtupbo(void)
 
 	/* set progress indicator to zero  */
 	paramset.percent=0;
-	if (paramset.ngs != 1) SetProgressBar();
+	if (paramset.ngs != 1 && !paramset.quiet_progress) SetProgressBar();
 
 
 	OUTPUTcount = 0; /* needed to make browser label unique */
 
 	mintuplesize=Tuplesize[1];
 	maxtuplesize=Tuplesize[NTS];
+	top_shift_mask=four_to_the[Tuplesize[NTS]-1]-1;
 	for(g=1;g<=NTS;g++)
 	{
+		tuple_mask[g]=four_to_the[Tuplesize[g]]-1;
 		Tuplehash[g]=(int *)farcalloc(four_to_the[Tuplesize[g]],sizeof(int));
 		Historysize[g]=2*(Tuplemaxdistance[g]+1)+2; /* The idea here is that no */
 		/* previous history pointer points back */
@@ -4004,10 +4316,10 @@ void newtupbo(void)
 			percentincrease = 0;
 			progbarpos++;
 			paramset.percent = progbarpos;
-			if (paramset.ngs != 1) SetProgressBar();
+			if (paramset.ngs != 1 && !paramset.quiet_progress) SetProgressBar();
 		}
 		if((i==0)  /* before start of sequence or */
-				||(strchr("acgtACGT",Sequence[i])==NULL))  /* not one of A,C,G,T */
+				||(!is_acgt[(unsigned char)Sequence[i]]))  /* not one of A,C,G,T */
 		{
 			badcharindex=i;
 			build_entire_code=1;
@@ -4016,7 +4328,7 @@ void newtupbo(void)
 			while((g<mintuplesize)&&(i<Length))
 			{
 				i++;
-				if(strchr("acgtACGT",Sequence[i])==NULL)
+				if(!is_acgt[(unsigned char)Sequence[i]])
 				{
 					badcharindex=i;
 					g=0;
@@ -4031,19 +4343,18 @@ void newtupbo(void)
 			code=0;
 			for(g=badcharindex+1;g<=i;g++)
 			{
-				code=code*4+Index[Sequence[g]];
+				code=(code<<2)+Index[(unsigned char)Sequence[g]];
 			}
 			if(i-badcharindex>=maxtuplesize){build_entire_code=0;}
 		}
 		else
 		{
-			code=(code%four_to_the[Tuplesize[NTS]-1])
-				*4+Index[Sequence[i]];
+			code=((code&top_shift_mask)<<2)+Index[(unsigned char)Sequence[i]];
 		}
 		Tuplecode[NTS]=code;
 		for(h=NTS-1;h>=1;h--)
 		{
-			Tuplecode[h]=code%four_to_the[Tuplesize[h]];
+			Tuplecode[h]=code&tuple_mask[h];
 		}
 
 		/* process index i using all the tuplesizes */
@@ -4181,7 +4492,6 @@ void newtupbo(void)
 										get_consensus(d);
 										if(ConsClasslength!=Classlength)
 											Classlength=ConsClasslength;
-										oldcopynumber=Copynumber;
 										/* repeat alignment using consensus */
 										Consensus_count[Classlength]++;
 										Rows=0;
@@ -4252,10 +4562,7 @@ void newtupbo(void)
 
 	/* close progress indicator */
 	paramset.percent = -1;
-	if (paramset.ngs != 1) SetProgressBar();
-
-	/* Added by Yozen on Feb 16, 2016. */
-	free(Bandcenter);
+	if (paramset.ngs != 1 && !paramset.quiet_progress) SetProgressBar();
 }
 
 

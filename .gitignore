@@ -1,6 +1,12 @@
 *.exe
+*.o
+src/*.o
+tollertr
+trf
 Release/
 Debug/
 *.sublime-*
 *.html
 *.dat
+*.mask
+__pycache__/

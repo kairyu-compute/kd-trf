@@ -2,7 +2,12 @@
 Tandem Repeats Finder
 Copyright (C) 1999-2020 Gary Benson
 
-This file is part of the Tandem Repeats Finder (TRF) program.
+Modified in TollerTR 0.1.0rc1 (2026): added -T/--threads parallel multi-contig
+execution, Advisory --memory-budget, native libdeflate/zlib .fa.gz input, and
+portable C11 ARM64/x86_64 compilation while preserving 100% of TRF v4.09.1 CLI
+options, output formats, and exit code conventions.
+
+This file is part of TollerTR, a modified version of Tandem Repeats Finder (TRF).
 
 TRF is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
@@ -19,7 +24,7 @@ License along with TRF.  If not, see <https://www.gnu.org/licenses/>.
 */
 
 /**************************************************************
- * trf.c :   Command line interface to the Tandem Repeats Finder
+ * trf.c :   Command line interface to TollerTR / Tandem Repeats Finder
  *
  ***************************************************************/
 
@@ -29,11 +34,13 @@ License along with TRF.  If not, see <https://www.gnu.org/licenses/>.
 #include <getopt.h>
 #include "trfrun.h"
 
+#define TOLLERTR_VERSION "0.1.0rc1"
+
 const char *usage =
   "\n\nPlease use: %s File Match Mismatch Delta PM PI Minscore MaxPeriod "
   "[options]\n"
   "\nWhere: (all weights, penalties, and scores are positive)"
-  "\n  File = sequences input file"
+  "\n  File = sequences input file (plain FASTA or gzip/BGZF .fa.gz)"
   "\n  Match  = matching weight"
   "\n  Mismatch  = mismatching penalty"
   "\n  Delta = indel penalty"
@@ -59,6 +66,12 @@ const char *usage =
   "appended to .dat"
   "\n                  output."
 #endif
+  "\n        -T <n>, --threads <n>"
+  "\n                  parallel worker processes for multi-contig FASTA "
+  "(default: 1)"
+  "\n        --memory-budget <SIZE>"
+  "\n                  Advisory memory cap (e.g. 256M, 1G) bounding worker "
+  "count and max TR wrap rows"
   "\n"
   "\nSee more information on the TRF Unix Help web page: "
   "https://tandem.bu.edu/trf/trf.unix.help.html"
@@ -71,6 +84,8 @@ const char *usage =
   "\nactcccacccgccccaccctcctgatcctgctatggacatggcctttccacatccctgtg"
   "\n"
   "\n"
+  "\nTollerTR " TOLLERTR_VERSION
+  " (modified from Tandem Repeats Finder v4.09.1)"
   "\nTandem Repeats Finder"
   "\nCopyright (C) 1999-2020 Gary Benson"
   "\n"
@@ -83,38 +98,135 @@ const char *usage =
 char *GetNamePartAddress( char *name );
 void  PrintBanner( void );
 
+static int parse_threads_arg( const char *arg, int *out_threads ) {
+    char *end = NULL;
+    long  val;
+    if ( arg == NULL || *arg == '\0' )
+        return -1;
+    val = strtol( arg, &end, 10 );
+    if ( end == arg || *end != '\0' || val < 1 || val > 256 )
+        return -1;
+    *out_threads = (int) val;
+    return 0;
+}
+
 int main( int ac, char **av ) {
-    char *pname;
+    char  *pname;
+    char **pos_av = NULL;
+    int    pos_ac = 0;
 
-    /* Handle a lone -v argument ourselves */
-    if ( ( ac == 2 ) && ( ( strcmp( av[1], "-v" ) == 0 ) ||
-                          ( strcmp( av[1], "-V" ) == 0 ) ) ) {
-        PrintBanner();
-        exit( 0 );
-    }
-
-    /* Expects exactly 8 non-option arguments */
-    if ( ac < 9 ) {
-        fprintf( stderr, usage, av[0] );
-        exit( 1 );
+    /* Handle lone version or help flags */
+    if ( ac == 2 ) {
+        if ( strcmp( av[1], "-v" ) == 0 || strcmp( av[1], "-V" ) == 0 ||
+             strcmp( av[1], "--version" ) == 0 ) {
+            PrintBanner();
+            exit( 0 );
+        }
+        if ( strcmp( av[1], "-u" ) == 0 || strcmp( av[1], "-U" ) == 0 ||
+             strcmp( av[1], "--help" ) == 0 ) {
+            printf( usage, av[0] );
+            exit( 0 );
+        }
     }
 
     /* set option defaults */
-    paramset.datafile         = 0;
-    paramset.maskedfile       = 0;
-    paramset.flankingsequence = 0;
-    paramset.flankinglength   = 500; /* Currently not user-configurable */
-    paramset.HTMLoff          = 0;
-    paramset.redundoff        = 0;
-    paramset.maxwraplength    = 2000000;
-    paramset.ngs              = 0; /* this is for unix systems only */
+    paramset.datafile            = 0;
+    paramset.maskedfile          = 0;
+    paramset.flankingsequence    = 0;
+    paramset.flankinglength      = 500; /* Currently not user-configurable */
+    paramset.HTMLoff             = 0;
+    paramset.redundoff           = 0;
+    paramset.maxwraplength       = 2000000;
+    paramset.ngs                 = 0; /* this is for unix systems only */
+    paramset.threads             = 1;
+    paramset.memory_budget_bytes = 0;
+    paramset.quiet_progress      = 0;
 
-    /* Parse command line options */
-    /* Assume that since the first checks were passed, options start at argument
-    8 getopt ignores the first array element, so start at element 8 */
-    char **opt_arr        = &av[8];
-    int    remaining_opts = ac - 8;
+    /* Allow -T/--threads and --memory-budget either before or after the 8
+     * positional TRF arguments by extracting leading occurrences cleanly. */
+    pos_av = (char **) malloc( (size_t) ac * sizeof( char * ) );
+    if ( pos_av == NULL ) {
+        fprintf( stderr, "Error: out of memory parsing arguments\n" );
+        exit( 2 );
+    }
+    pos_av[pos_ac++] = av[0];
+    {
+        int idx = 1;
+        while ( idx < ac && pos_ac < 9 ) {
+            if ( strcmp( av[idx], "-T" ) == 0 ||
+                 strcmp( av[idx], "--threads" ) == 0 ||
+                 strcmp( av[idx], "-threads" ) == 0 ) {
+                if ( idx + 1 >= ac ||
+                     parse_threads_arg( av[idx + 1], &paramset.threads ) != 0 ) {
+                    fprintf( stderr,
+                      "Error: invalid thread count for %s (expected 1..256)\n",
+                      av[idx] );
+                    free( pos_av );
+                    exit( 2 );
+                }
+                idx += 2;
+                continue;
+            }
+            if ( strncmp( av[idx], "--threads=", 10 ) == 0 ||
+                 strncmp( av[idx], "-threads=", 9 ) == 0 ) {
+                const char *val = strchr( av[idx], '=' ) + 1;
+                if ( parse_threads_arg( val, &paramset.threads ) != 0 ) {
+                    fprintf( stderr,
+                      "Error: invalid thread count in %s (expected 1..256)\n",
+                      av[idx] );
+                    free( pos_av );
+                    exit( 2 );
+                }
+                idx++;
+                continue;
+            }
+            if ( strcmp( av[idx], "--memory-budget" ) == 0 ||
+                 strcmp( av[idx], "-memory-budget" ) == 0 ) {
+                if ( idx + 1 >= ac ||
+                     toller_parse_memory_budget(
+                       av[idx + 1], &paramset.memory_budget_bytes ) != 0 ) {
+                    fprintf( stderr,
+                      "Error: invalid size for %s (e.g. 256M, 1G)\n",
+                      av[idx] );
+                    free( pos_av );
+                    exit( 2 );
+                }
+                idx += 2;
+                continue;
+            }
+            if ( strncmp( av[idx], "--memory-budget=", 16 ) == 0 ||
+                 strncmp( av[idx], "-memory-budget=", 15 ) == 0 ) {
+                const char *val = strchr( av[idx], '=' ) + 1;
+                if ( toller_parse_memory_budget(
+                       val, &paramset.memory_budget_bytes ) != 0 ) {
+                    fprintf( stderr,
+                      "Error: invalid size in %s (e.g. 256M, 1G)\n",
+                      av[idx] );
+                    free( pos_av );
+                    exit( 2 );
+                }
+                idx++;
+                continue;
+            }
+            pos_av[pos_ac++] = av[idx++];
+        }
+        while ( idx < ac ) {
+            pos_av[pos_ac++] = av[idx++];
+        }
+    }
+
+    /* Expects exactly 8 non-option arguments */
+    if ( pos_ac < 9 ) {
+        fprintf( stderr, usage, av[0] );
+        free( pos_av );
+        exit( 1 );
+    }
+
+    /* Parse trailing command line options starting after the 8 positional args */
+    char **opt_arr        = &pos_av[8];
+    int    remaining_opts = pos_ac - 8;
     while ( 1 ) {
+        enum { OPT_MEM_BUDGET = 1001 };
         static struct option long_options[] = {
             { "help", no_argument, 0, 'u' },                  /* -u, -U */
             { "version", no_argument, 0, 'v' },               /* -v, -V */
@@ -130,6 +242,8 @@ int main( int ac, char **av ) {
             { "NGS", no_argument, &paramset.ngs, 1 }, /* -NGS */
 #endif
             { "maxlength", required_argument, 0, 'l' }, /* -l, -L */
+            { "threads", required_argument, 0, 'T' },   /* -T, --threads */
+            { "memory-budget", required_argument, 0, OPT_MEM_BUDGET },
             { 0, 0, 0, 0 }
         };
         /* getopt_long stores the option index here. */
@@ -137,7 +251,7 @@ int main( int ac, char **av ) {
 
         /* Accept upper and lower-case variants of options */
         int c = getopt_long_only( remaining_opts, opt_arr,
-          "uvdmfhrUVDMFHRl:L:", long_options, &option_index );
+          "uvdmfhrUVDMFHRl:L:T:", long_options, &option_index );
 
         /* Detect the end of the options. */
         if ( c == -1 )
@@ -147,28 +261,19 @@ int main( int ac, char **av ) {
         case 0:
             if ( long_options[option_index].flag == 0 )
                 break;
-
-            /* Here you can use a function like strcasecmp to check if a
-            particular flag long option was given, and then do something
-            if you like (eg, print a message when testing). */
-
-            // Example:
-            /*if (strcasecmp(long_options[option_index].name, "ngs") == 0){
-                    printf("NGS option was given.\n");
-            }
-            */
-
             break;
 
         case 'u':
         case 'U':
             printf( usage, av[0] );
+            free( pos_av );
             exit( 0 );
             break;
 
         case 'v':
         case 'V':
             PrintBanner();
+            free( pos_av );
             exit( 0 );
             break;
 
@@ -202,10 +307,31 @@ int main( int ac, char **av ) {
             if ( ( atol( optarg ) < 1 ) ) {
                 fprintf(
                   stderr, "Error: max TR length must be at least 1 million\n" );
+                free( pos_av );
                 exit( 2 );
             }
-            paramset.maxwraplength = atof( optarg ) * 1e6;
+            paramset.maxwraplength = (unsigned int) ( atof( optarg ) * 1e6 );
+            break;
 
+        case 'T':
+            if ( parse_threads_arg( optarg, &paramset.threads ) != 0 ) {
+                fprintf( stderr,
+                  "Error: invalid thread count '%s' (expected 1..256)\n",
+                  optarg );
+                free( pos_av );
+                exit( 2 );
+            }
+            break;
+
+        case OPT_MEM_BUDGET:
+            if ( toller_parse_memory_budget(
+                   optarg, &paramset.memory_budget_bytes ) != 0 ) {
+                fprintf( stderr,
+                  "Error: invalid --memory-budget '%s' (e.g. 256M, 1G)\n",
+                  optarg );
+                free( pos_av );
+                exit( 2 );
+            }
             break;
 
         case '?':
@@ -218,17 +344,19 @@ int main( int ac, char **av ) {
     }
 
     /* get input parameters */
-    strcpy( paramset.inputfilename, av[1] );
+    snprintf(
+      paramset.inputfilename, sizeof( paramset.inputfilename ), "%s", pos_av[1] );
     paramset.use_stdin = 0;
-    pname              = GetNamePartAddress( av[1] );
-    strcpy( paramset.outputprefix, pname );
-    paramset.match     = atoi( av[2] );
-    paramset.mismatch  = atoi( av[3] );
-    paramset.indel     = atoi( av[4] );
-    paramset.PM        = atoi( av[5] );
-    paramset.PI        = atoi( av[6] );
-    paramset.minscore  = atoi( av[7] );
-    paramset.maxperiod = atoi( av[8] );
+    pname              = GetNamePartAddress( pos_av[1] );
+    snprintf(
+      paramset.outputprefix, sizeof( paramset.outputprefix ), "%s", pname );
+    paramset.match     = atoi( pos_av[2] );
+    paramset.mismatch  = atoi( pos_av[3] );
+    paramset.indel     = atoi( pos_av[4] );
+    paramset.PM        = atoi( pos_av[5] );
+    paramset.PI        = atoi( pos_av[6] );
+    paramset.minscore  = atoi( pos_av[7] );
+    paramset.maxperiod = atoi( pos_av[8] );
     paramset.guihandle = 0;
     if ( paramset.HTMLoff )
         paramset.datafile = 1;
@@ -240,7 +368,7 @@ int main( int ac, char **av ) {
     }
 
 #if ( defined( UNIXGUI ) + defined( UNIXCONSOLE ) ) >= 1
-    if ( 0 == strcmp( "-", av[1] ) ) {
+    if ( 0 == strcmp( "-", pos_av[1] ) ) {
         if ( paramset.ngs ) {
             paramset.use_stdin = 1;
             paramset.HTMLoff   = 1;
@@ -248,12 +376,15 @@ int main( int ac, char **av ) {
             fprintf(
               stderr, "\n\nPlease use -ngs flag if piping input into TRF" );
             fprintf( stderr, "\n" );
+            free( pos_av );
             exit( -1 );
         }
     }
 #endif
 
-    /* call the fuction on trfrun.h that controls execution */
+    free( pos_av );
+
+    /* call the function in trfrun.h that controls execution */
     if ( paramset.ngs ) {
 
         int rc = TRFControlRoutine();
@@ -278,7 +409,7 @@ char *GetNamePartAddress( char *name ) {
     char dirsymbol = '\\';
 #endif
 
-    i     = strlen( name ) - 1;
+    i     = (int) strlen( name ) - 1;
     pname = &name[i];
     while ( i > 0 && *pname != dirsymbol ) {
         pname--;
@@ -290,9 +421,14 @@ char *GetNamePartAddress( char *name ) {
 }
 
 void PrintBanner( void ) {
+    fprintf( stderr,
+      "\nTollerTR %s (modified from Tandem Repeats Finder v4.09.1, gzip=%s)",
+      TOLLERTR_VERSION, toller_gzip_backend_name() );
     fprintf( stderr, "\nTandem Repeats Finder, Version %s", versionstring );
     fprintf( stderr,
-      "\nCopyright (C) Dr. Gary Benson 1999-2012. All rights reserved.\n" );
+      "\nCopyright (C) Dr. Gary Benson 1999-2020. All rights reserved.\n" );
+    fprintf( stderr,
+      "Licensed under GNU Affero General Public License v3.0 or later.\n" );
 
     return;
 }

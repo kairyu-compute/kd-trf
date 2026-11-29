@@ -2,7 +2,12 @@
 Tandem Repeats Finder
 Copyright (C) 1999-2020 Gary Benson
 
-This file is part of the Tandem Repeats Finder (TRF) program.
+Modified in TollerTR 0.1.0rc1 (2026): native libdeflate/zlib .fa.gz reader,
+deterministic persistent fork() multi-contig worker pool (-T/--threads),
+Advisory --memory-budget planning, on-demand chunked DP matrix allocation,
+and fast buffered .dat/-ngs/.mask output formatting.
+
+This file is part of TollerTR, a modified version of Tandem Repeats Finder (TRF).
 
 TRF is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as
@@ -89,9 +94,11 @@ void FreeList( IL *headptr );
 #include "tr30dat.h"
 #include "tr30dat.c"
 #include "trfclean.h"
+#include "toller_io.h"
+#include "toller_parallel.h"
 
 #ifndef _MAX_PATH
-#define _MAX_PATH 260
+#define _MAX_PATH 4096
 #endif
 
 // how much memory to allocate at first when loading a sequence
@@ -106,13 +113,193 @@ int LoadSequenceFromFileBenson( FASTASEQUENCE *pseq,
                  process a file over 2GB properly */
 int  TRFControlRoutine( void );
 void TRF( FASTASEQUENCE *pseq );
-void PrintError( char *errortext );
-void PrintProgress( char *progresstext );
+void PrintError( const char *errortext );
+void PrintProgress( const char *progresstext );
 void SetProgressBar( void );
 
 #ifdef UNIXGUI
 extern void set_progress_bar( double fraction );
 #endif
+
+static int TollerFormatDatToBuffer( IL *list, const FASTASEQUENCE *seq,
+  int include_file_header, TollerBuf *out ) {
+    IL *lpointer;
+    const char *seq1 = seq->sequence - 1;
+    int seq_len      = (int) seq->length;
+
+    if ( include_file_header && paramset.ngs != 1 ) {
+        if ( toller_buf_printf( out,
+               "Tandem Repeats Finder Program written by:\n\n"
+               "Gary Benson\n"
+               "Program in Bioinformatics\n"
+               "Boston University\n"
+               "Version %s\n",
+               versionstring ) != 0 )
+            return -1;
+    }
+
+    if ( paramset.ngs ) {
+        if ( list != NULL ) {
+            if ( toller_buf_printf( out, "@%s\n", seq->name ) != 0 )
+                return -1;
+        }
+    } else {
+        if ( toller_buf_printf( out,
+               "\n\nSequence: %s\n\n\n\nParameters: %d %d %d %d %d %d %d\n\n\n",
+               seq->name, paramset.match, paramset.mismatch, paramset.indel,
+               paramset.PM, paramset.PI, paramset.minscore,
+               paramset.maxperiod ) != 0 )
+            return -1;
+    }
+
+    for ( lpointer = list; lpointer != NULL; lpointer = lpointer->next ) {
+        if ( toller_buf_printf( out,
+               "%d %d %d %.1f %d %d %d %d %d %d %d %d %.2f %s ",
+               lpointer->first, lpointer->last, lpointer->period,
+               lpointer->copies, lpointer->size, lpointer->matches,
+               lpointer->indels, lpointer->score, lpointer->acount,
+               lpointer->ccount, lpointer->gcount, lpointer->tcount,
+               lpointer->entropy, lpointer->pattern ) != 0 )
+            return -1;
+
+        if ( lpointer->last >= lpointer->first ) {
+            if ( toller_buf_append( out, seq1 + lpointer->first,
+                   (size_t)( lpointer->last - lpointer->first + 1 ) ) != 0 )
+                return -1;
+        }
+
+        if ( paramset.ngs ) {
+            int flankstart = max( 1, lpointer->first - 50 );
+            int flankend   = min( seq_len, lpointer->last + 50 );
+
+            if ( toller_buf_putc( out, ' ' ) != 0 )
+                return -1;
+            if ( lpointer->first == 1 ) {
+                if ( toller_buf_putc( out, '.' ) != 0 )
+                    return -1;
+            } else {
+                if ( toller_buf_append( out, seq1 + flankstart,
+                       (size_t)( lpointer->first - flankstart ) ) != 0 )
+                    return -1;
+            }
+
+            if ( toller_buf_putc( out, ' ' ) != 0 )
+                return -1;
+            if ( lpointer->last == seq_len ) {
+                if ( toller_buf_putc( out, '.' ) != 0 )
+                    return -1;
+            } else {
+                if ( toller_buf_append( out, seq1 + lpointer->last + 1,
+                       (size_t)( flankend - lpointer->last ) ) != 0 )
+                    return -1;
+            }
+        }
+
+        if ( toller_buf_putc( out, '\n' ) != 0 )
+            return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    char  prefix[_MAX_PATH];
+    char  paramstring[128];
+    FILE *destdfp;
+    FILE *destmfp;
+    FILE *desthfp;
+    int   foundsome;
+} TollerMultiCtx;
+
+static int TollerWorkerExec( int ordinal, const FASTASEQUENCE *seq,
+  TollerBuf *dat_out, TollerBuf *mask_out, int *out_repeat_count,
+  void *user_ctx ) {
+    TollerMultiCtx *ctx = (TollerMultiCtx *) user_ctx;
+    char            input[_MAX_PATH + 32];
+    char            outh[_MAX_PATH + 192];
+    char            line[_MAX_PATH + 192];
+    FASTASEQUENCE   local_seq = *seq;
+
+    snprintf( hsequence, sizeof( hsequence ), "Sequence: %s\n", local_seq.name );
+    snprintf( hlength, sizeof( hlength ), "Length:  %u", local_seq.length );
+
+    snprintf( input, sizeof( input ), "%s.s%d", ctx->prefix, ordinal );
+    snprintf( paramset.inputfilename, sizeof( paramset.inputfilename ), "%s",
+      input );
+    snprintf( paramset.outputprefix, sizeof( paramset.outputprefix ), "%s",
+      input );
+    paramset.multisequencefile = 1;
+    paramset.sequenceordinal   = ordinal;
+    paramset.quiet_progress    = 1;
+
+    counterInSeq = 0;
+    TRF( &local_seq );
+
+    if ( paramset.datafile ) {
+        if ( TollerFormatDatToBuffer(
+               GlobalIndexList, &local_seq, ( ordinal == 1 ), dat_out ) != 0 ) {
+            FreeList( GlobalIndexList );
+            GlobalIndexList     = NULL;
+            GlobalIndexListTail = NULL;
+            return -1;
+        }
+    }
+
+    if ( !paramset.HTMLoff && paramset.outputcount == 0 ) {
+        snprintf( outh, sizeof( outh ), "%s.%s.1.html", input,
+          ctx->paramstring );
+        remove( outh );
+        snprintf( line, sizeof( line ), "%s.%s.1.txt.html", input,
+          ctx->paramstring );
+        remove( line );
+    }
+
+    if ( paramset.maskedfile ) {
+        if ( FormatMaskedToBuffer( GlobalIndexList, Sequence, local_seq.length,
+               local_seq.name, mask_out ) != 0 ) {
+            FreeList( GlobalIndexList );
+            GlobalIndexList     = NULL;
+            GlobalIndexListTail = NULL;
+            return -1;
+        }
+    }
+
+    *out_repeat_count = paramset.outputcount;
+
+    FreeList( GlobalIndexList );
+    GlobalIndexList     = NULL;
+    GlobalIndexListTail = NULL;
+    return 0;
+}
+
+static int TollerParentEmit( int ordinal, const char *seq_name,
+  int repeat_count, const char *dat_bytes, size_t dat_len,
+  const char *mask_bytes, size_t mask_len, void *user_ctx ) {
+    TollerMultiCtx *ctx = (TollerMultiCtx *) user_ctx;
+
+    if ( paramset.datafile && dat_len > 0u ) {
+        if ( fwrite( dat_bytes, 1u, dat_len, ctx->destdfp ) != dat_len )
+            return -1;
+    }
+
+    if ( !paramset.HTMLoff && repeat_count > 0 ) {
+        char outh[_MAX_PATH + 192];
+        snprintf( outh, sizeof( outh ), "%s.s%d.%s.1.html", ctx->prefix,
+          ordinal, ctx->paramstring );
+        fprintf( ctx->desthfp,
+          "<TR><TD><CENTER>%d</CENTER></TD>"
+          "<TD><CENTER><A TARGET=\"%s\" HREF=\"%s\">%s</A>"
+          "</CENTER></TD><TD><CENTER>%d</CENTER></TD></TR>",
+          ordinal, outh, outh, seq_name, repeat_count );
+        ctx->foundsome = 1;
+    }
+
+    if ( paramset.maskedfile && mask_len > 0u ) {
+        if ( fwrite( mask_bytes, 1u, mask_len, ctx->destmfp ) != mask_len )
+            return -1;
+    }
+
+    return 0;
+}
 
 /***********************************************
  *   This routine can act on a multiple-sequence
@@ -121,62 +308,71 @@ extern void set_progress_bar( double fraction );
  ************************************************/
 
 int TRFControlRoutine( void ) {
-    FILE *srcfp, *outmfp, *outdfp, *destmfp, *destdfp = NULL;
-    char  source[_MAX_PATH], input[_MAX_PATH], outm[_MAX_PATH], outd[_MAX_PATH],
-      prefix[_MAX_PATH], destm[_MAX_PATH], destd[_MAX_PATH], desth[_MAX_PATH],
-      paramstring[_MAX_PATH], outh[_MAX_PATH];
-    int           a, i, loadstatus, foundsome = 0;
-    char          line[1000];
-    FILE *        desthfp;
+    TollerReader *reader;
+    FILE *        destmfp = NULL, *destdfp = NULL, *desthfp = NULL;
+    char          source[_MAX_PATH], input[_MAX_PATH + 32], prefix[_MAX_PATH],
+      destm[_MAX_PATH + 192], destd[_MAX_PATH + 192], desth[_MAX_PATH + 192],
+      paramstring[128], outh[_MAX_PATH + 192];
+    int           i, loadstatus, foundsome = 0;
+    int           eff_workers = 1;
+    unsigned int  eff_maxwrap = paramset.maxwraplength;
+    char          line[_MAX_PATH + 192];
+    int           open_err = 0;
     FASTASEQUENCE seq;
 
     /* save names locally so they can be replaced later */
-    strcpy( source, paramset.inputfilename );
-    strcpy( prefix, paramset.outputprefix );
+    snprintf( source, sizeof( source ), "%s", paramset.inputfilename );
+    snprintf( prefix, sizeof( prefix ), "%s", paramset.outputprefix );
 
-    /* open input file for reading */
-    if ( paramset.use_stdin ) {
-        srcfp = stdin;
-    } else {
-        srcfp = fopen( source, "rb" );
-        if ( srcfp == NULL ) {
-            sprintf( line, "%s not found", source );
-            PrintError( line );
-            paramset.endstatus = CTRL_BADFNAME;
-            paramset.running   = 0;
-            return CTRL_BADFNAME;
-        }
+    /* Apply Advisory --memory-budget resource planning */
+    toller_plan_resources( paramset.threads, paramset.memory_budget_bytes,
+      paramset.maxwraplength, &eff_workers, &eff_maxwrap );
+    paramset.maxwraplength = eff_maxwrap;
+
+    /* open plain or gzip/BGZF input stream */
+    reader = toller_reader_open(
+      source, paramset.use_stdin, line, sizeof( line ), &open_err );
+    if ( reader == NULL ) {
+        PrintError( line );
+        paramset.endstatus = ( open_err == -1 ) ? CTRL_BADFNAME : CTRL_BADFORMAT;
+        paramset.running   = 0;
+        return paramset.endstatus;
     }
 
     /* get the first sequence */
     if ( paramset.ngs != 1 )
         PrintProgress( "Loading sequence..." );
 
-    loadstatus = LoadSequenceFromFileEugene( &seq, srcfp );
+    loadstatus = toller_load_sequence( reader, &seq );
 
     if ( loadstatus < 0 ) {
+        if ( loadstatus == -2 )
+            PrintError( "FASTA input terminated too early" );
         PrintError( "Error while loading sequence" );
         paramset.endstatus = CTRL_BADFORMAT; /* ok for now */
         paramset.running   = 0;
-        fclose( srcfp );
+        toller_reader_close( reader );
         return CTRL_BADFORMAT;
     }
 
     /* generate the parameter string to be used in file names */
-    sprintf( paramstring, "%d.%d.%d.%d.%d.%d.%d", paramset.match,
-      paramset.mismatch, paramset.indel, paramset.PM, paramset.PI,
-      paramset.minscore, paramset.maxperiod );
+    snprintf( paramstring, sizeof( paramstring ), "%d.%d.%d.%d.%d.%d.%d",
+      paramset.match, paramset.mismatch, paramset.indel, paramset.PM,
+      paramset.PI, paramset.minscore, paramset.maxperiod );
 
-    sprintf( hparameters, "Parameters: %d %d %d %d %d %d %d\n", paramset.match,
-      paramset.mismatch, paramset.indel, paramset.PM, paramset.PI,
-      paramset.minscore, paramset.maxperiod );
+    snprintf( hparameters, sizeof( hparameters ),
+      "Parameters: %d %d %d %d %d %d %d\n", paramset.match, paramset.mismatch,
+      paramset.indel, paramset.PM, paramset.PI, paramset.minscore,
+      paramset.maxperiod );
 
     /* based on number of sequences in file use different approach */
     if ( loadstatus == 0 ) /* only one sequence in file */
     {
+        TollerBuf dat_buf;
+        TollerBuf mask_buf;
 
-        sprintf( hsequence, "Sequence: %s\n", seq.name );
-        sprintf( hlength, "Length:  %d", seq.length );
+        snprintf( hsequence, sizeof( hsequence ), "Sequence: %s\n", seq.name );
+        snprintf( hlength, sizeof( hlength ), "Length:  %u", seq.length );
 
         paramset.multisequencefile = 0;
         paramset.sequenceordinal   = 1;
@@ -185,15 +381,11 @@ int TRFControlRoutine( void ) {
         TRF( &seq );
 
         if ( paramset.datafile ) {
-
-            /* Added by Yevgeniy Gelfand on Jan 27, 2010  */
-            /* To have smaller sequences not send results */
-            /* to disc to improve performance             */
-
             if ( paramset.ngs ) {
                 destdfp = stdout;
             } else {
-                sprintf( destd, "%s.%s.dat", prefix, paramstring );
+                snprintf( destd, sizeof( destd ), "%s.%s.dat", prefix,
+                  paramstring );
                 destdfp = fopen( destd, "w" );
                 if ( destdfp == NULL ) {
                     PrintError( "Unable to open data file for writing in "
@@ -202,92 +394,36 @@ int TRFControlRoutine( void ) {
                 }
             }
 
-            {
-
-                IL *lpointer;
-                int charcount;
-
-                if ( paramset.ngs != 1 ) {
-                    fprintf( destdfp,
-                      "Tandem Repeats Finder Program written by:\n\n" );
-                    fprintf( destdfp, "Gary Benson\n" );
-                    fprintf( destdfp, "Program in Bioinformatics\n" );
-                    fprintf( destdfp, "Boston University\n" );
-                    fprintf( destdfp, "Version %s\n", versionstring );
-                }
-
-                // fprintf(destdfp,"\n\n%s%s",hsequence, hparameters);
-
-                if ( paramset.ngs ) {
-
-                    /* only print if we have at least 1 record */
-                    if ( NULL != GlobalIndexList ) {
-                        fprintf( destdfp, "@%s\n", seq.name );
-                    }
-
-                } else {
-                    fprintf( destdfp,
-                      "\n\nSequence: %s\n\n\n\nParameters: %d %d %d %d %d %d "
-                      "%d\n\n\n",
-                      seq.name, paramset.match, paramset.mismatch,
-                      paramset.indel, paramset.PM, paramset.PI,
-                      paramset.minscore, paramset.maxperiod );
-                }
-
-                for ( lpointer = GlobalIndexList; lpointer != NULL;
-                      lpointer = lpointer->next ) {
-                    fprintf( destdfp,
-                      "%d %d %d %.1f %d %d %d %d %d %d %d %d %.2f %s ",
-                      lpointer->first, lpointer->last, lpointer->period,
-                      lpointer->copies, lpointer->size, lpointer->matches,
-                      lpointer->indels, lpointer->score, lpointer->acount,
-                      lpointer->ccount, lpointer->gcount, lpointer->tcount,
-                      lpointer->entropy, lpointer->pattern );
-                    for ( charcount = lpointer->first;
-                          charcount <= lpointer->last; charcount++ )
-                        fprintf( destdfp, "%c", Sequence[charcount] );
-
-                    /* print short flanks to .dat file */
-                    if ( paramset.ngs ) {
-                        int flankstart, flankend;
-
-                        flankstart = lpointer->first - 50;
-                        flankstart = max( 1, flankstart );
-                        flankend   = lpointer->last + 50;
-                        flankend   = min( Length, flankend );
-
-                        fprintf( destdfp, " " );
-                        if ( lpointer->first == 1 ) {
-                            fprintf( destdfp, "." );
-                        } else {
-                            for ( charcount = flankstart;
-                                  charcount < lpointer->first; charcount++ )
-                                fprintf( destdfp, "%c", Sequence[charcount] );
-                        }
-
-                        fprintf( destdfp, " " );
-                        if ( lpointer->last == Length ) {
-                            fprintf( destdfp, "." );
-                        } else {
-                            for ( charcount = lpointer->last + 1;
-                                  charcount <= flankend; charcount++ )
-                                fprintf( destdfp, "%c", Sequence[charcount] );
-                        }
-                    }
-
-                    fprintf( destdfp, "\n" );
-                }
+            toller_buf_init( &dat_buf );
+            if ( TollerFormatDatToBuffer( GlobalIndexList, &seq, 1, &dat_buf ) !=
+                 0 ) {
+                PrintError( "Insufficient memory formatting data output" );
+                exit( -1 );
             }
+            if ( dat_buf.len > 0u )
+                fwrite( dat_buf.data, 1u, dat_buf.len, destdfp );
+            toller_buf_free( &dat_buf );
         }
 
-        /* masked file moved here so Sequence is not "ruined" by Ns for .dat
-         * output */
-        {
-            char maskstring[_MAX_PATH];
-            sprintf(
-              maskstring, "%s.%s.mask", paramset.outputprefix, paramstring );
-            MakeMaskedFile(
-              GlobalIndexList, paramset.maskedfile, Sequence, maskstring );
+        if ( paramset.maskedfile ) {
+            snprintf( destm, sizeof( destm ), "%s.%s.mask", prefix, paramstring );
+            destmfp = fopen( destm, "w" );
+            if ( destmfp == NULL ) {
+                PrintError( "Unable to open output file for writing in "
+                            "MakeMaskedFile routine!" );
+                exit( -1 );
+            }
+            toller_buf_init( &mask_buf );
+            if ( FormatMaskedToBuffer(
+                   GlobalIndexList, Sequence, seq.length, seq.name, &mask_buf ) !=
+                 0 ) {
+                PrintError( "Insufficient memory formatting masked output" );
+                exit( -1 );
+            }
+            if ( mask_buf.len > 0u )
+                fwrite( mask_buf.data, 1u, mask_buf.len, destmfp );
+            toller_buf_free( &mask_buf );
+            fclose( destmfp );
         }
 
         FreeList( GlobalIndexList );
@@ -295,10 +431,13 @@ int TRFControlRoutine( void ) {
         GlobalIndexListTail = NULL;
 
         free( seq.sequence );
-        fclose( srcfp );
+        toller_reader_close( reader );
 
         if ( destdfp ) {
-            fclose( destdfp );
+            if ( destdfp == stdout )
+                fflush( stdout );
+            else
+                fclose( destdfp );
             destdfp = NULL;
         }
 
@@ -314,13 +453,8 @@ int TRFControlRoutine( void ) {
      *   output.
      **********************************************************/
 
-    /* generate the parameter string to be used in file names */
-    sprintf( paramstring, "%d.%d.%d.%d.%d.%d.%d", paramset.match,
-      paramset.mismatch, paramset.indel, paramset.PM, paramset.PI,
-      paramset.minscore, paramset.maxperiod );
-
     /* open sumary table file */
-    sprintf( desth, "%s.%s.summary.html", prefix, paramstring );
+    snprintf( desth, sizeof( desth ), "%s.%s.summary.html", prefix, paramstring );
     if ( !paramset.HTMLoff ) {
         desthfp = fopen( desth, "w" );
         if ( desthfp == NULL ) {
@@ -332,7 +466,7 @@ int TRFControlRoutine( void ) {
 
     /* open masked file if requested */
     if ( paramset.maskedfile ) {
-        sprintf( destm, "%s.%s.mask", prefix, paramstring );
+        snprintf( destm, sizeof( destm ), "%s.%s.mask", prefix, paramstring );
         destmfp = fopen( destm, "w" );
         if ( destmfp == NULL ) {
             PrintError( "Unable to open masked file for writing in "
@@ -345,7 +479,7 @@ int TRFControlRoutine( void ) {
         if ( paramset.ngs ) {
             destdfp = stdout;
         } else {
-            sprintf( destd, "%s.%s.dat", prefix, paramstring );
+            snprintf( destd, sizeof( destd ), "%s.%s.dat", prefix, paramstring );
             destdfp = fopen( destd, "w" );
             if ( destdfp == NULL ) {
                 PrintError( "Unable to open data file for writing in "
@@ -390,180 +524,148 @@ int TRFControlRoutine( void ) {
           "</TR>\n" );
     }
 
-    /******************************************
-     *   process every sequence in file
-     *******************************************/
-    i = 1;
-    for ( ;; ) {
+    if ( eff_workers > 1 ) {
+        TollerMultiCtx mctx;
+        int            n_done;
 
-        sprintf( hsequence, "Sequence: %s\n", seq.name );
-        sprintf( hlength, "Length:  %d", seq.length );
+        memset( &mctx, 0, sizeof( mctx ) );
+        snprintf( mctx.prefix, sizeof( mctx.prefix ), "%s", prefix );
+        snprintf(
+          mctx.paramstring, sizeof( mctx.paramstring ), "%s", paramstring );
+        mctx.destdfp   = destdfp;
+        mctx.destmfp   = destmfp;
+        mctx.desthfp   = desthfp;
+        mctx.foundsome = 0;
 
-        /* set the prefix to be used for naming of output */
-        sprintf( input, "%s.s%d", prefix, i );
-        strcpy( paramset.inputfilename, input );
-        strcpy( paramset.outputprefix, input );
+        n_done = toller_run_parallel( reader, &seq, eff_workers,
+          paramset.memory_budget_bytes, TollerWorkerExec, TollerParentEmit,
+          &mctx );
+        if ( n_done < 0 ) {
+            PrintError( "Error while processing sequences in parallel workers" );
+            toller_reader_close( reader );
+            if ( paramset.maskedfile && destmfp )
+                fclose( destmfp );
+            if ( paramset.datafile && destdfp && destdfp != stdout )
+                fclose( destdfp );
+            if ( !paramset.HTMLoff && desthfp )
+                fclose( desthfp );
+            paramset.endstatus = CTRL_BADFORMAT;
+            paramset.running   = 0;
+            return CTRL_BADFORMAT;
+        }
+        i         = n_done;
+        foundsome = mctx.foundsome;
+    } else {
+        TollerBuf dat_buf;
+        TollerBuf mask_buf;
 
-        /* call the tandem repeats finder routine */
-        counterInSeq = 0;
-        TRF( &seq );
+        toller_buf_init( &dat_buf );
+        toller_buf_init( &mask_buf );
 
-        if ( paramset.datafile ) {
+        /******************************************
+         *   process every sequence in file (single-worker fast path)
+         *******************************************/
+        i = 1;
+        for ( ;; ) {
+            snprintf(
+              hsequence, sizeof( hsequence ), "Sequence: %s\n", seq.name );
+            snprintf( hlength, sizeof( hlength ), "Length:  %u", seq.length );
 
-            /* Added by Yevgeniy Gelfand on Jan 27, 2010  */
-            /* To have smaller sequences not send results */
-            /* to disc to improve performance             */
-            {
+            /* set the prefix to be used for naming of output */
+            snprintf( input, sizeof( input ), "%s.s%d", prefix, i );
+            snprintf( paramset.inputfilename, sizeof( paramset.inputfilename ),
+              "%s", input );
+            snprintf( paramset.outputprefix, sizeof( paramset.outputprefix ),
+              "%s", input );
 
-                IL *lpointer;
-                int charcount;
+            /* call the tandem repeats finder routine */
+            counterInSeq = 0;
+            TRF( &seq );
 
-                /* only for the first one write the header */
-                if ( i == 1 ) {
-                    if ( paramset.ngs != 1 ) {
-                        fprintf( destdfp,
-                          "Tandem Repeats Finder Program written by:\n\n" );
-                        fprintf( destdfp, "Gary Benson\n" );
-                        fprintf( destdfp, "Program in Bioinformatics\n" );
-                        fprintf( destdfp, "Boston University\n" );
-                        fprintf( destdfp, "Version %s\n", versionstring );
-                    }
+            if ( paramset.datafile ) {
+                toller_buf_reset( &dat_buf );
+                if ( TollerFormatDatToBuffer(
+                       GlobalIndexList, &seq, ( i == 1 ), &dat_buf ) != 0 ) {
+                    PrintError( "Insufficient memory formatting data output" );
+                    exit( -1 );
                 }
+                if ( dat_buf.len > 0u )
+                    fwrite( dat_buf.data, 1u, dat_buf.len, destdfp );
+            }
 
-                // fprintf(destdfp,"\n\n%s%s",hsequence, hparameters);
-
-                if ( paramset.ngs ) {
-
-                    /* only print if we have at least 1 record */
-                    if ( NULL != GlobalIndexList ) {
-                        fprintf( destdfp, "@%s\n", seq.name );
-                    }
-
+            if ( !paramset.HTMLoff ) {
+                /* print table rows based on repeat count */
+                snprintf( outh, sizeof( outh ), "%s.%s.1.html", input,
+                  paramstring );
+                if ( paramset.outputcount > 0 ) {
+                    /* print a table raw to the summary table */
+                    fprintf( desthfp,
+                      "<TR><TD><CENTER>%d</CENTER></TD>"
+                      "<TD><CENTER><A TARGET=\"%s\" HREF=\"%s\">%s</A>"
+                      "</CENTER></TD><TD><CENTER>%d</CENTER></TD></TR>",
+                      i, outh, outh, seq.name, paramset.outputcount );
+                    foundsome = 1;
                 } else {
-                    fprintf( destdfp,
-                      "\n\nSequence: %s\n\n\n\nParameters: %d %d %d %d %d %d "
-                      "%d\n\n\n",
-                      seq.name, paramset.match, paramset.mismatch,
-                      paramset.indel, paramset.PM, paramset.PI,
-                      paramset.minscore, paramset.maxperiod );
-                }
-
-                for ( lpointer = GlobalIndexList; lpointer != NULL;
-                      lpointer = lpointer->next ) {
-                    fprintf( destdfp,
-                      "%d %d %d %.1f %d %d %d %d %d %d %d %d %.2f %s ",
-                      lpointer->first, lpointer->last, lpointer->period,
-                      lpointer->copies, lpointer->size, lpointer->matches,
-                      lpointer->indels, lpointer->score, lpointer->acount,
-                      lpointer->ccount, lpointer->gcount, lpointer->tcount,
-                      lpointer->entropy, lpointer->pattern );
-                    for ( charcount = lpointer->first;
-                          charcount <= lpointer->last; charcount++ )
-                        fprintf( destdfp, "%c", Sequence[charcount] );
-
-                    /* print short flanks to .dat file */
-                    if ( paramset.ngs ) {
-                        int flankstart, flankend;
-
-                        flankstart = lpointer->first - 50;
-                        flankstart = max( 1, flankstart );
-                        flankend   = lpointer->last + 50;
-                        flankend   = min( Length, flankend );
-
-                        fprintf( destdfp, " " );
-                        if ( lpointer->first == 1 ) {
-                            fprintf( destdfp, "." );
-                        } else {
-                            for ( charcount = flankstart;
-                                  charcount < lpointer->first; charcount++ )
-                                fprintf( destdfp, "%c", Sequence[charcount] );
-                        }
-
-                        fprintf( destdfp, " " );
-                        if ( lpointer->last == Length ) {
-                            fprintf( destdfp, "." );
-                        } else {
-                            for ( charcount = lpointer->last + 1;
-                                  charcount <= flankend; charcount++ )
-                                fprintf( destdfp, "%c", Sequence[charcount] );
-                        }
-                    }
-
-                    fprintf( destdfp, "\n" );
+                    /* remove html files if no output in it */
+                    remove( outh );
+                    snprintf( line, sizeof( line ), "%s.%s.1.txt.html", input,
+                      paramstring );
+                    remove( line );
                 }
             }
-        }
 
-        if ( !paramset.HTMLoff ) {
-            /* print table rows based on repeat count */
-            sprintf( outh, "%s.%s.1.html", input, paramstring );
-            if ( paramset.outputcount > 0 ) {
-                /* print a table raw to the summary table */
-                fprintf( desthfp,
-                  "<TR><TD><CENTER>%d</CENTER></TD>"
-                  "<TD><CENTER><A TARGET=\"%s\" HREF=\"%s\">%s</A>"
-                  "</CENTER></TD><TD><CENTER>%d</CENTER></TD></TR>",
-                  i, outh, outh, seq.name, paramset.outputcount );
-                foundsome = 1;
+            if ( paramset.maskedfile ) {
+                toller_buf_reset( &mask_buf );
+                if ( FormatMaskedToBuffer( GlobalIndexList, Sequence,
+                       seq.length, seq.name, &mask_buf ) != 0 ) {
+                    PrintError(
+                      "Insufficient memory formatting masked output" );
+                    exit( -1 );
+                }
+                if ( mask_buf.len > 0u )
+                    fwrite( mask_buf.data, 1u, mask_buf.len, destmfp );
+            }
+
+            FreeList( GlobalIndexList );
+            GlobalIndexList     = NULL;
+            GlobalIndexListTail = NULL;
+
+            /* free the data associated with the sequence */
+            free( seq.sequence );
+
+            /* if more sequences load and repeat */
+            if ( loadstatus > 0 ) {
+                if ( paramset.ngs != 1 )
+                    PrintProgress( "Loading sequence file..." );
+
+                loadstatus = toller_load_sequence( reader, &seq );
+                if ( loadstatus < 0 ) {
+                    if ( loadstatus == -2 )
+                        PrintError( "FASTA input terminated too early" );
+                    PrintError( "Error while loading sequence" );
+                    toller_buf_free( &dat_buf );
+                    toller_buf_free( &mask_buf );
+                    toller_reader_close( reader );
+                    if ( paramset.maskedfile && destmfp )
+                        fclose( destmfp );
+                    if ( paramset.datafile && destdfp && destdfp != stdout )
+                        fclose( destdfp );
+                    if ( !paramset.HTMLoff && desthfp )
+                        fclose( desthfp );
+                    paramset.endstatus = CTRL_BADFORMAT;
+                    paramset.running   = 0;
+                    return CTRL_BADFORMAT;
+                }
+
+                paramset.sequenceordinal++;
+                i++;
             } else {
-                /* remove html files if no output in it */
-                remove( outh );
-                sprintf( line, "%s.%s.1.txt.html", input, paramstring );
-                remove( line );
+                break;
             }
         }
 
-        /* masked file moved here so Sequence is not "ruined" by Ns for .dat
-         * output */
-        {
-            char maskstring[_MAX_PATH];
-            sprintf( maskstring, "%s.s%d.%s.mask", prefix, i, paramstring );
-            MakeMaskedFile(
-              GlobalIndexList, paramset.maskedfile, Sequence, maskstring );
-        }
-
-        /* append new output to destination files */
-        if ( paramset.maskedfile ) {
-            /* recreate the name of the masked sequence file */
-            sprintf( outm, "%s.s%d.%s.mask", prefix, i, paramstring );
-            outmfp = fopen( outm, "r" );
-            if ( outmfp == NULL ) {
-                PrintError( "Unable to open masked file for reading in "
-                            "TRFControlRoutine routine!" );
-                exit( -1 );
-            }
-            /* copy until end of file */
-            while ( 1 ) {
-                a = getc( outmfp );
-                if ( a == EOF )
-                    break;
-                putc( a, destmfp );
-            }
-            fclose( outmfp );
-
-            /* remove intermediary file */
-            remove( outm );
-        }
-
-        FreeList( GlobalIndexList );
-        GlobalIndexList     = NULL;
-        GlobalIndexListTail = NULL;
-
-        /* free the data associated with the sequence */
-        free( seq.sequence );
-
-        /* if more sequences load and repeat */
-        if ( loadstatus > 0 ) {
-            if ( paramset.ngs != 1 )
-                PrintProgress( "Loading sequence file..." );
-
-            loadstatus = LoadSequenceFromFileEugene( &seq, srcfp );
-
-            paramset.sequenceordinal++;
-            i++;
-        } else {
-            break;
-        }
+        toller_buf_free( &dat_buf );
+        toller_buf_free( &mask_buf );
     }
 
     if ( !paramset.HTMLoff ) {
@@ -576,17 +678,22 @@ int TRFControlRoutine( void ) {
     }
 
     /* close files */
-    fclose( srcfp );
+    toller_reader_close( reader );
     if ( paramset.maskedfile )
         fclose( destmfp );
-    if ( paramset.datafile )
-        fclose( destdfp );
+    if ( paramset.datafile ) {
+        if ( destdfp == stdout )
+            fflush( stdout );
+        else
+            fclose( destdfp );
+    }
 
     if ( !paramset.HTMLoff )
         fclose( desthfp );
 
     /* set output file name to the summary table */
-    strcpy( paramset.outputfilename, desth );
+    snprintf( paramset.outputfilename, sizeof( paramset.outputfilename ), "%s",
+      desth );
 
     paramset.endstatus = CTRL_SUCCESS;
     paramset.running   = 0;
@@ -598,10 +705,10 @@ int TRFControlRoutine( void ) {
  *   is used by the control routine above.
  **************************************************/
 void TRF( FASTASEQUENCE *pseq ) {
-    unsigned int i; /* used at the end to free memory */
-    int *        stemp;
-    char htmlstring[_MAX_PATH], txtstring[_MAX_PATH], paramstring[_MAX_PATH],
-      datstring[_MAX_PATH], maskstring[_MAX_PATH], messagebuffer[100];
+    int  i; /* used at the end to free memory */
+    char htmlstring[_MAX_PATH + 192], txtstring[_MAX_PATH + 192],
+      paramstring[128], datstring[_MAX_PATH + 192], maskstring[_MAX_PATH + 192],
+      messagebuffer[100];
 
     /* added Nov 1, 2012 by Y. Gelfand */
     init_bestperiodlist();
@@ -610,7 +717,7 @@ void TRF( FASTASEQUENCE *pseq ) {
     print_flanking = paramset.flankingsequence;
 
     /* allocate memory for file names */
-    if ( paramset.ngs != 1 )
+    if ( paramset.ngs != 1 && !paramset.quiet_progress )
         PrintProgress( "Allocating Memory..." );
 
     /* change made for NGS data analysis */
@@ -619,50 +726,9 @@ void TRF( FASTASEQUENCE *pseq ) {
     /* make MAXWRAPLENGTH = 1000 for smaller for small sequences */
     maxwraplength = min( paramset.maxwraplength, pseq->length );
 
-    /* allocate memory */
-    S = (int **) malloc( ( maxwraplength + 1 ) * sizeof( int * ) );
-    if ( S == NULL ) {
-        PrintError( "Unable to allocate memory for S array" );
-        exit( -1 );
-    }
-    // stemp = (int *) malloc(((MAXWRAPLENGTH+1)*(MAXBANDWIDTH+1)) *
-    // sizeof(int)); memset(stemp,0,((MAXWRAPLENGTH+1)*(MAXBANDWIDTH+1)) *
-    // sizeof(int));
-    /* Yozen Jan 26, 2016: We control the compilation and we're going to be
-    using C99 or greater standard C; don't need to cast, and we can use the
-    pointer to determine the size. Also, use calloc instead of malloc+memset. */
-    stemp = calloc( ( ( size_t )( maxwraplength + 1 ) * ( MAXBANDWIDTH + 1 ) ),
-      sizeof( *stemp ) );
-    if ( stemp == NULL ) {
-        char errmsg[255];
-#if ( __x86_64__ + __x86_64 + __amd64 + __amd64__ + _M_AMD64 + _M_X64 ) > 1
-        snprintf( errmsg, 255,
-          "Unable to allocate %lu bytes for stemp array. Please set a lower "
-          "value for the longest TR length. (%s:%d)\n",
-          ( ( maxwraplength + 1 ) * ( MAXBANDWIDTH + 1 ) ) * sizeof( *stemp ),
-          __FILE__, __LINE__ );
-#else
-        snprintf( errmsg, 255,
-          "Unable to allocate %u bytes for stemp array. Please set a lower "
-          "value for the longest TR length. (%s:%d)\n",
-          ( ( maxwraplength + 1 ) * ( MAXBANDWIDTH + 1 ) ) * sizeof( *stemp ),
-          __FILE__, __LINE__ );
-#endif
-        PrintError( errmsg );
-        exit( -1 );
-    }
-    for ( i = 0; i <= maxwraplength; i++ ) {
-        S[i] = stemp;
-        stemp += MAXBANDWIDTH + 1;
-    }
-    S[0][0] = 1;
-
-    /* AlignPair holds the characters and alignments of the current */
-    /* primary and secondary sequences  */
-    AlignPair.textprime  = newAlignPairtext( 2 * maxwraplength );
-    AlignPair.textsecnd  = newAlignPairtext( 2 * maxwraplength );
-    AlignPair.indexprime = newAlignPairindex( 2 * maxwraplength );
-    AlignPair.indexsecnd = newAlignPairindex( 2 * maxwraplength );
+    /* On-demand chunked DP matrix and AlignPair allocation (TollerTR 0.1.0rc1) */
+    toller_dp_init( maxwraplength );
+    toller_alignpair_init();
 
     /* set algorithm's parameters */
     Alpha       = paramset.match;
@@ -682,9 +748,9 @@ void TRF( FASTASEQUENCE *pseq ) {
     MAXDISTANCE = MAXPATTERNSIZE = max( MAXDISTANCE, 200 );
 
     /* generate the parameter string to be used in file names */
-    sprintf( paramstring, "%d.%d.%d.%d.%d.%d.%d", paramset.match,
-      paramset.mismatch, paramset.indel, paramset.PM, paramset.PI,
-      paramset.minscore, paramset.maxperiod );
+    snprintf( paramstring, sizeof( paramstring ), "%d.%d.%d.%d.%d.%d.%d",
+      paramset.match, paramset.mismatch, paramset.indel, paramset.PM,
+      paramset.PI, paramset.minscore, paramset.maxperiod );
 
     Reportmin       = 0;
     ldong           = 0;
@@ -693,10 +759,14 @@ void TRF( FASTASEQUENCE *pseq ) {
     Test            = 1;
 
     /* print the names of the files */
-    sprintf( htmlstring, "%s.%s.html", paramset.outputprefix, paramstring );
-    sprintf( txtstring, "%s.%s.txt.html", paramset.outputprefix, paramstring );
-    sprintf( datstring, "%s.%s.dat", paramset.outputprefix, paramstring );
-    sprintf( maskstring, "%s.%s.mask", paramset.outputprefix, paramstring );
+    snprintf( htmlstring, sizeof( htmlstring ), "%s.%s.html",
+      paramset.outputprefix, paramstring );
+    snprintf( txtstring, sizeof( txtstring ), "%s.%s.txt.html",
+      paramset.outputprefix, paramstring );
+    snprintf( datstring, sizeof( datstring ), "%s.%s.dat",
+      paramset.outputprefix, paramstring );
+    snprintf( maskstring, sizeof( maskstring ), "%s.%s.mask",
+      paramset.outputprefix, paramstring );
 
     /* start txt file */
     if ( !paramset.HTMLoff ) {
@@ -726,7 +796,7 @@ void TRF( FASTASEQUENCE *pseq ) {
           paramset.PI, paramset.minscore, paramset.maxperiod );
     }
 
-    if ( paramset.ngs != 1 )
+    if ( paramset.ngs != 1 && !paramset.quiet_progress )
         PrintProgress( "Initializing data structures..." );
 
     Distance = new_distancelist();
@@ -740,7 +810,7 @@ void TRF( FASTASEQUENCE *pseq ) {
     /* modified 5/23/05 G. Benson */
     init_distanceseenarray();
 
-    if ( paramset.ngs != 1 )
+    if ( paramset.ngs != 1 && !paramset.quiet_progress )
         PrintProgress( "Computing TR Model Statistics..." );
 
     init_and_fill_coin_toss_stats2000_with_4tuplesizes();
@@ -802,11 +872,11 @@ void TRF( FASTASEQUENCE *pseq ) {
     }
 
     if ( paramset.multisequencefile ) {
-        sprintf(
-          messagebuffer, "Scanning Sequence %d...", paramset.sequenceordinal );
-        if ( paramset.ngs != 1 )
+        snprintf( messagebuffer, sizeof( messagebuffer ),
+          "Scanning Sequence %d...", paramset.sequenceordinal );
+        if ( paramset.ngs != 1 && !paramset.quiet_progress )
             PrintProgress( messagebuffer );
-    } else if ( paramset.ngs != 1 ) {
+    } else if ( paramset.ngs != 1 && !paramset.quiet_progress ) {
         PrintProgress( "Scanning..." );
     }
 
@@ -840,20 +910,16 @@ void TRF( FASTASEQUENCE *pseq ) {
      * global variables this could be impossible to fix.
      *****************************************************************/
 
-    if ( paramset.ngs != 1 )
+    if ( paramset.ngs != 1 && !paramset.quiet_progress )
         PrintProgress( "Freeing Memory..." );
 
-    free( S[0] );
-    free( S );
+    toller_dp_free();
     free( Statistics_Distance );
     free( Criteria_count );
     free( Consensus_count );
     free( Cell_count );
     free( Outputsize_count );
-    free( AlignPair.textprime );
-    free( AlignPair.textsecnd );
-    free( AlignPair.indexprime );
-    free( AlignPair.indexsecnd );
+    toller_alignpair_free();
     free( Tag );
     free( Index );
     /* free_distanceseenlist(); */
@@ -872,7 +938,7 @@ void TRF( FASTASEQUENCE *pseq ) {
 
     free( Sortmultiples );
 
-    if ( paramset.ngs != 1 )
+    if ( paramset.ngs != 1 && !paramset.quiet_progress )
         PrintProgress( "Resolving output..." );
 
     /* this function define on trfclean.h */
@@ -886,13 +952,13 @@ void TRF( FASTASEQUENCE *pseq ) {
     /* added Nov 1, 2012 by Y. Gelfand */
     free_bestperiodlist();
 
-    if ( paramset.ngs != 1 )
+    if ( paramset.ngs != 1 && !paramset.quiet_progress )
         PrintProgress( "Done." );
 
     return;
 }
 
-void PrintError( char *errortext ) {
+void PrintError( const char *errortext ) {
     /* the code here depends on the environment defined above */
 #if defined( WINDOWSGUI )
     MessageBox(
@@ -908,7 +974,7 @@ void PrintError( char *errortext ) {
     return;
 }
 
-void PrintProgress( char *progresstext ) {
+void PrintProgress( const char *progresstext ) {
     /* platform dependent code */
 #if defined( WINDOWSGUI )
     /* send message to status bar */

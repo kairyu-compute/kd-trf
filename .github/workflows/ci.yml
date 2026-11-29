@@ -1,0 +1,102 @@
+name: TollerTR CI
+
+on:
+  push:
+    branches: ["main", "release/*"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm, ubuntu-24.04]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout TollerTR (full history for pinned TRF v4.09.1 baseline)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libdeflate-dev \
+            zlib1g-dev \
+            python3
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libdeflate pkg-config
+
+      - name: Verify AGPL-3.0 COPYING, LICENSE, and THIRD_PARTY_NOTICES.md
+        run: |
+          grep -q "GNU AFFERO GENERAL PUBLIC LICENSE" COPYING
+          grep -q "Version 3, 19 November 2007" COPYING
+          cmp COPYING LICENSE
+          test -f THIRD_PARTY_NOTICES.md
+          echo "Verified verbatim AGPL-3.0 COPYING/LICENSE and THIRD_PARTY_NOTICES.md."
+
+      - name: Build stock TRF v4.09.1 baseline from pinned upstream commit
+        run: |
+          UPSTREAM_SHA="8c4af0f32ca1da631d7b8ac1da35486d7a122e23"
+          git cat-file -e "${UPSTREAM_SHA}^{commit}"
+          rm -rf /tmp/stock-trf-src
+          mkdir -p /tmp/stock-trf-src
+          git archive "${UPSTREAM_SHA}" | tar -x -C /tmp/stock-trf-src
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            CC_BIN=clang
+          else
+            CC_BIN=gcc
+          fi
+          "${CC_BIN}" -O2 -DUNIXCONSOLE /tmp/stock-trf-src/src/trf.c -lm -o /tmp/stock-trf
+          /tmp/stock-trf -v
+
+      - name: Build TollerTR with native libdeflate (-O3, zero warnings)
+        run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            NCPU="$(sysctl -n hw.ncpu)"
+            CC_BIN=clang
+          else
+            NCPU="$(nproc)"
+            CC_BIN=gcc
+          fi
+          make distclean
+          make CC="${CC_BIN}" USE_LIBDEFLATE=1 CFLAGS="-Werror" -j"${NCPU}" tollertr
+          ./tollertr -v 2>&1 | grep -q "gzip=libdeflate"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            otool -L ./tollertr | tee /tmp/linkage.txt
+            grep -q "libdeflate" /tmp/linkage.txt
+          else
+            ldd ./tollertr | tee /tmp/linkage.txt
+            grep -q "libdeflate" /tmp/linkage.txt
+          fi
+
+      - name: Run differential byte-for-byte parity suite (libdeflate, 0 diffs vs TRF v4.09.1)
+        run: |
+          python3 tests/ci_tollertr_parity.py \
+            --stock /tmp/stock-trf \
+            --tollertr ./tollertr
+
+      - name: Verify zlib fallback build (USE_LIBDEFLATE=0) and parity
+        run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            CC_BIN=clang
+          else
+            CC_BIN=gcc
+          fi
+          rm -f src/toller_io.o tollertr
+          make CC="${CC_BIN}" USE_LIBDEFLATE=0 CFLAGS="-Werror" tollertr
+          ./tollertr -v 2>&1 | grep -q "gzip=zlib"
+          python3 tests/ci_tollertr_parity.py \
+            --stock /tmp/stock-trf \
+            --tollertr ./tollertr
