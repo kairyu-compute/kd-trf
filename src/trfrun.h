@@ -201,6 +201,17 @@ static int TollerFormatDatToBuffer( IL *list, const FASTASEQUENCE *seq,
     return 0;
 }
 
+static void toller_copy_str( char *dst, size_t dst_sz, const char *src ) {
+    size_t n;
+    if ( dst_sz == 0u )
+        return;
+    n = strlen( src );
+    if ( n >= dst_sz )
+        n = dst_sz - 1u;
+    memcpy( dst, src, n );
+    dst[n] = '\0';
+}
+
 typedef struct {
     char  prefix[_MAX_PATH];
     char  paramstring[128];
@@ -223,10 +234,10 @@ static int TollerWorkerExec( int ordinal, const FASTASEQUENCE *seq,
     snprintf( hlength, sizeof( hlength ), "Length:  %u", local_seq.length );
 
     snprintf( input, sizeof( input ), "%s.s%d", ctx->prefix, ordinal );
-    snprintf( paramset.inputfilename, sizeof( paramset.inputfilename ), "%s",
-      input );
-    snprintf( paramset.outputprefix, sizeof( paramset.outputprefix ), "%s",
-      input );
+    toller_copy_str(
+      paramset.inputfilename, sizeof( paramset.inputfilename ), input );
+    toller_copy_str(
+      paramset.outputprefix, sizeof( paramset.outputprefix ), input );
     paramset.multisequencefile = 1;
     paramset.sequenceordinal   = ordinal;
     paramset.quiet_progress    = 1;
@@ -321,8 +332,8 @@ int TRFControlRoutine( void ) {
     FASTASEQUENCE seq;
 
     /* save names locally so they can be replaced later */
-    snprintf( source, sizeof( source ), "%s", paramset.inputfilename );
-    snprintf( prefix, sizeof( prefix ), "%s", paramset.outputprefix );
+    toller_copy_str( source, sizeof( source ), paramset.inputfilename );
+    toller_copy_str( prefix, sizeof( prefix ), paramset.outputprefix );
 
     /* Apply Advisory --memory-budget resource planning */
     toller_plan_resources( paramset.threads, paramset.memory_budget_bytes,
@@ -573,10 +584,10 @@ int TRFControlRoutine( void ) {
 
             /* set the prefix to be used for naming of output */
             snprintf( input, sizeof( input ), "%s.s%d", prefix, i );
-            snprintf( paramset.inputfilename, sizeof( paramset.inputfilename ),
-              "%s", input );
-            snprintf( paramset.outputprefix, sizeof( paramset.outputprefix ),
-              "%s", input );
+            toller_copy_str(
+              paramset.inputfilename, sizeof( paramset.inputfilename ), input );
+            toller_copy_str(
+              paramset.outputprefix, sizeof( paramset.outputprefix ), input );
 
             /* call the tandem repeats finder routine */
             counterInSeq = 0;
@@ -692,8 +703,8 @@ int TRFControlRoutine( void ) {
         fclose( desthfp );
 
     /* set output file name to the summary table */
-    snprintf( paramset.outputfilename, sizeof( paramset.outputfilename ), "%s",
-      desth );
+    toller_copy_str(
+      paramset.outputfilename, sizeof( paramset.outputfilename ), desth );
 
     paramset.endstatus = CTRL_SUCCESS;
     paramset.running   = 0;
@@ -706,8 +717,8 @@ int TRFControlRoutine( void ) {
  **************************************************/
 void TRF( FASTASEQUENCE *pseq ) {
     int  i; /* used at the end to free memory */
-    char htmlstring[_MAX_PATH + 192], txtstring[_MAX_PATH + 192],
-      paramstring[128], datstring[_MAX_PATH + 192], maskstring[_MAX_PATH + 192],
+    char htmlstring[_MAX_PATH + 256], txtstring[_MAX_PATH + 256],
+      paramstring[128], datstring[_MAX_PATH + 256], maskstring[_MAX_PATH + 256],
       messagebuffer[100];
 
     /* added Nov 1, 2012 by Y. Gelfand */

@@ -235,7 +235,7 @@ IL *GetList( char *datafile ) {
 
 IL *RemoveBySize( IL *headptr, int maxsize ) {
     IL *currptr;
-    IL *prevptr;
+    IL *prevptr = NULL;
 
     /* loop thru list removing all elements with period > maxsize */
     for ( currptr = headptr; currptr != NULL; ) {
@@ -265,7 +265,7 @@ IL *RemoveBySize( IL *headptr, int maxsize ) {
 IL *SortByIndex( IL *headptr ) {
     IL *currptr;
     IL *holdptr;
-    IL *prevptr;
+    IL *prevptr = NULL;
     int dif; /* flags when changes occur in one pass */
 
     if ( headptr == NULL )
@@ -312,7 +312,7 @@ IL *SortByIndex( IL *headptr ) {
 IL *RemoveRedundancy( IL *headptr ) {
     IL *iptr;      /* first pointer of a pair being examined */
     IL *jptr;      /* second pointer of a pair being examined */
-    IL *previptr;  /* points to element before iptr */
+    IL *previptr = NULL;  /* points to element before iptr */
     IL *prevjptr;  /* points to element before jptr */
     int overlap;   /* overlap of two intervals */
     int iinterval; /* first pointer index interval */
@@ -412,7 +412,7 @@ int IsRedundant( IL *iptr, IL *jptr ) {
 IL *SortByCount( IL *headptr ) {
     IL *currptr;
     IL *holdptr;
-    IL *prevptr;
+    IL *prevptr = NULL;
     int dif; /* flags when changes occur in one pass */
 
     if ( headptr == NULL )
@@ -460,7 +460,7 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
     char  string1[260];
     char  string2[260];
     char  string3[260];
-    char  tempfile[_MAX_PATH + 32];
+    char  tempfile[_MAX_PATH + 320];
     FILE *al_fp, *tmp_fp;
     IL *  currptr;
     int   moving; /* in loop moving=1 to copy strings to tempfile */
@@ -534,7 +534,7 @@ void CleanAlignments( IL *headptr, char *alignmentfile ) {
 void BreakAlignments( IL *headptr, char *alignmentfile ) {
     FILE *al_fp;
     FILE *out_fp;
-    char  outfile[_MAX_PATH + 32];
+    char  outfile[_MAX_PATH + 320];
     int   nfiles;
     IL *  currptr;
     int   alignments;
@@ -681,9 +681,9 @@ void OutputHTML( IL *headptr, char *tablefile, char *alignmentfile ) {
     int   i, j;
     int   alignments;
     int   nfiles;
-    char  outfile[_MAX_PATH + 32];
-    char  linkfile[_MAX_PATH + 32];
-    char  namebuffer[_MAX_PATH + 32];
+    char  outfile[_MAX_PATH + 320];
+    char  linkfile[_MAX_PATH + 320];
+    char  namebuffer[_MAX_PATH + 320];
 
     /* find out how many elements there are and how
        many files will be needed */

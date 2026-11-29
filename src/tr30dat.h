@@ -360,10 +360,10 @@ typedef struct {
     uint64_t     memory_budget_bytes;
     int          quiet_progress;
 
-    char inputfilename[_MAX_PATH]; /* constant defined in stdlib */
-    char outputprefix[_MAX_PATH];
-    char outputdirectory[_MAX_PATH];
-    char outputfilename[_MAX_PATH];
+    char inputfilename[_MAX_PATH + 64]; /* constant defined in stdlib */
+    char outputprefix[_MAX_PATH + 64];
+    char outputdirectory[_MAX_PATH + 64];
+    char outputfilename[_MAX_PATH + 320];
     int  multisequencefile; /* flags if file has more than one sequence */
     int  sequenceordinal;   /* holds seq. index starting on 1 */
     int  outputcount;       /* repeats found */
